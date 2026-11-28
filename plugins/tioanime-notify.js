@@ -3,6 +3,7 @@
 // Notificador automático de nuevos episodios — TioAnime (SUB) + LatAnime (LAT/ESP)
 
 import axios        from 'axios'
+import { generateWAMessageFromContent, getDevice } from 'baileys';
 import * as cheerio from 'cheerio'
 import fs           from 'fs'
 import path         from 'path'
@@ -2212,10 +2213,48 @@ const handler = async (m, { conn, text, usedPrefix, command, isOwner }) => {
       if (!lista.length) return m.reply(`❌ Sin episodios de TioAnime disponibles. Intenta más tarde.`)
     } catch (err) { return m.reply(`❌ Error: ${err.message}`) }
 
-    // Sin número: lista de los 10 más recientes para elegir
+    // Sin número: lista de los 10 más recientes para elegir (con botones en móvil)
     if (!raw) {
       const top = lista.slice(0, 10)
-      return m.reply(`📋 *10 episodios más recientes (TioAnime):*\n\n` + top.map((e, i) => `${i + 1}. *${e.titulo}* — Ep ${zeroPad(e.epNum)}`).join('\n') + `\n\n👉 Para enviar uno, usa *${usedPrefix}tioexample <número>*\nEj: *${usedPrefix}tioexample 3* envía el #3 de la lista.`)
+      const textoLista = `📋 *10 episodios más recientes (TioAnime):*\n\n` + top.map((e, i) => `${i + 1}. *${e.titulo}* — Ep ${zeroPad(e.epNum)}`).join('\n') + `\n\n👉 Para enviar uno, usa *${usedPrefix}tioexample <número>*\nEj: *${usedPrefix}tioexample 3* envía el #3 de la lista.`
+      let isMobile = true
+      try { const device = getDevice(m.key.id); isMobile = device !== 'desktop' && device !== 'web' } catch { /* por defecto botones */ }
+      if (isMobile) {
+        try {
+          const interactiveMessage = {
+            body: { text: `📋 *10 episodios más recientes (TioAnime):*\n\nToca un episodio para enviarlo.` },
+            footer: { text: `${global.wm || 'Rikka-TakaradaMD'}` },
+            header: { title: '*TioAnime*', hasMediaAttachment: false },
+            nativeFlowMessage: {
+              buttons: [{
+                name: 'single_select',
+                buttonParamsJson: JSON.stringify({
+                  title: 'Elegir episodio',
+                  sections: [{
+                    title: 'Más recientes',
+                    highlight_label: '',
+                    rows: top.map((e, i) => ({
+                      header: `${e.titulo}`.substring(0, 60),
+                      title: `Episodio ${zeroPad(e.epNum)}`,
+                      description: 'Toca para enviar este episodio',
+                      id: `${usedPrefix}tioexample ${i + 1}`
+                    }))
+                  }]
+                })
+              }],
+              messageParamsJson: ''
+            }
+          }
+          const msg = generateWAMessageFromContent(
+            m.chat,
+            { viewOnceMessage: { message: { messageContextInfo: { deviceListMetadata: {}, deviceListMetadataVersion: 2 }, interactiveMessage } } },
+            { userJid: conn.user.jid, quoted: m }
+          )
+          await conn.relayMessage(m.chat, msg.message, { messageId: msg.key.id })
+          return
+        } catch (err) { console.error(`[tioanime-notify] Error al enviar lista con botones: ${err.message}`) }
+      }
+      return m.reply(textoLista)
     }
 
     // Con número: envía solo ese episodio de la lista
