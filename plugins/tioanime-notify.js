@@ -2272,8 +2272,8 @@ const handler = async (m, { conn, text, usedPrefix, command, isOwner }) => {
   }
 
   if (command === 'latexample') {
-    const cantidad = Math.min(Math.max(parseInt(text?.trim()) || 1, 1), 10)
-    await m.reply(`🔍 Obteniendo los *${cantidad}* episodio(s) más reciente(s) de *LatAnime*...`)
+    const raw = text?.trim() || ''
+    const num = parseInt(raw)
 
     let lista = []
     try {
@@ -2281,18 +2281,60 @@ const handler = async (m, { conn, text, usedPrefix, command, isOwner }) => {
       if (!lista.length) return m.reply(`❌ Sin episodios de LatAnime disponibles. Intenta más tarde.`)
     } catch (err) { return m.reply(`❌ Error: ${err.message}`) }
 
-    const seleccion = lista.slice(0, cantidad)
-    if (seleccion.length > 1) {
-      await m.reply(`📋 *${seleccion.length} episodios seleccionados (LatAnime):*\n\n` + seleccion.map((e, i) => `${i + 1}. *${e.titulo}* — Ep ${zeroPad(e.epNum)}`).join('\n') + `\n\n⏳ _Se enviarán de uno en uno..._`)
+    // Sin número: lista de los 10 más recientes para elegir (con botones en móvil)
+    if (!raw) {
+      const top = lista.slice(0, 10)
+      const textoLista = `📋 *10 episodios más recientes (LatAnime):*\n\n` + top.map((e, i) => `${i + 1}. *${e.titulo}* — Ep ${zeroPad(e.epNum)}`).join('\n') + `\n\n👉 Para enviar uno, usa *${usedPrefix}latexample <número>*\nEj: *${usedPrefix}latexample 3* envía el #3 de la lista.`
+      let isMobile = true
+      try { const device = getDevice(m.key.id); isMobile = device !== 'desktop' && device !== 'web' } catch { /* por defecto botones */ }
+      if (isMobile) {
+        try {
+          const interactiveMessage = {
+            body: { text: `📋 *10 episodios más recientes (LatAnime):*\n\nToca un episodio para enviarlo.` },
+            footer: { text: `${global.wm || 'Rikka-TakaradaMD'}` },
+            header: { title: '*LatAnime*', hasMediaAttachment: false },
+            nativeFlowMessage: {
+              buttons: [{
+                name: 'single_select',
+                buttonParamsJson: JSON.stringify({
+                  title: 'Elegir episodio',
+                  sections: [{
+                    title: 'Más recientes',
+                    highlight_label: '',
+                    rows: top.map((e, i) => ({
+                      header: `${e.titulo}`.substring(0, 60),
+                      title: `Episodio ${zeroPad(e.epNum)}`,
+                      description: 'Toca para enviar este episodio',
+                      id: `${usedPrefix}latexample ${i + 1}`
+                    }))
+                  }]
+                })
+              }],
+              messageParamsJson: ''
+            }
+          }
+          const msg = generateWAMessageFromContent(
+            m.chat,
+            { viewOnceMessage: { message: { messageContextInfo: { deviceListMetadata: {}, deviceListMetadataVersion: 2 }, interactiveMessage } } },
+            { userJid: conn.user.jid, quoted: m }
+          )
+          await conn.relayMessage(m.chat, msg.message, { messageId: msg.key.id })
+          return
+        } catch (err) { console.error(`[tioanime-notify] Error al enviar lista con botones: ${err.message}`) }
+      }
+      return m.reply(textoLista)
     }
 
-    for (const ep of seleccion) {
-      const queueId = `${m.chat}:${ep.id}`
-      if (global.tioQueuedIds.has(queueId)) continue
-      const recipients = m.chat === CENTRAL_CHAT_ID ? getRecipientChatIds() : [m.chat]
-      global.tioEpisodeQueue.push({ chatId: m.chat, ep, manual: true, recipients })
-      global.tioQueuedIds.add(queueId)
-    }
+    // Con número: envía solo ese episodio de la lista
+    if (!Number.isInteger(num) || num < 1 || num > 10) return m.reply(`❌ Usa un número del *1* al *10*.\nEj: *${usedPrefix}latexample 3*`)
+    const ep = lista[num - 1]
+    if (!ep) return m.reply(`❌ No hay episodio #${num} en la lista de los 10 más recientes.`)
+    const queueId = `${m.chat}:${ep.id}`
+    if (global.tioQueuedIds.has(queueId)) return m.reply(`⏳ *${ep.titulo}* — Ep ${zeroPad(ep.epNum)} ya está en cola.`)
+    const recipients = m.chat === CENTRAL_CHAT_ID ? getRecipientChatIds() : [m.chat]
+    global.tioEpisodeQueue.push({ chatId: m.chat, ep, manual: true, recipients })
+    global.tioQueuedIds.add(queueId)
+    await m.reply(`📤 Enviando *${ep.titulo}* — Ep ${zeroPad(ep.epNum)}...`)
     procesarCola().catch(e => console.error(`[tioanime-notify] Error en latexample: ${e.message}`))
     return
   }
