@@ -248,75 +248,27 @@ export function wrapSafeSaveCreds(rawSaveCreds, authDir) {
 }
 
 /**
- * Rastrea fallos de descifrado (`messages.decrypt-failed`) en una ventana
- * deslizante para decidir cuándo:
- *  - subir nuevas pre-keys (`uploadPreKeys`),
- *  - reiniciar la sesión Signal de un remitente concreto (`resetPeer`),
- *  - purgar la caché efímera global y reconectar (`purgeAndReconnect`).
+ * Construye el identificador exacto de `sender-key` que usa Baileys en
+ * `authState.keys` (`<groupJid>::<signalUser>::<deviceId>`) a partir del
+ * `ProtocolAddress.toString()` devuelto por `jidToSignalProtocolAddress`.
  */
-export function createDecryptFailureMonitor({
-  windowMs = 60_000,
-  peerThreshold = 2,
-  globalThreshold = 6,
-  purgeCooldownMs = 10 * 60 * 1000,
-  preKeyCooldownMs = 2 * 60 * 1000,
-} = {}) {
-  const peerEvents = new Map();
-  let globalEvents = [];
-  let lastPurgeAt = 0;
-  let lastPreKeyUploadAt = 0;
-
-  return {
-    record({ peerJid = '', isPreKeyError = false } = {}, now = Date.now()) {
-      globalEvents = globalEvents.filter((ts) => now - ts <= windowMs);
-      globalEvents.push(now);
-
-      let peerCount = 0;
-      if (peerJid) {
-        const list = (peerEvents.get(peerJid) || []).filter((ts) => now - ts <= windowMs);
-        list.push(now);
-        peerEvents.set(peerJid, list);
-        peerCount = list.length;
-        // Evitar crecimiento infinito si hay muchos chats
-        if (peerEvents.size > 300) {
-          for (const [k, v] of peerEvents) {
-            if (!v.length || now - v[v.length - 1] > windowMs) peerEvents.delete(k);
-          }
-        }
-      }
-
-      const shouldUploadPreKeys = Boolean(isPreKeyError) && (now - lastPreKeyUploadAt >= preKeyCooldownMs);
-      if (shouldUploadPreKeys) lastPreKeyUploadAt = now;
-
-      const shouldPurgeAndReconnect = globalEvents.length >= globalThreshold && (now - lastPurgeAt >= purgeCooldownMs);
-      if (shouldPurgeAndReconnect) {
-        lastPurgeAt = now;
-        globalEvents = [];
-        peerEvents.clear();
-      }
-
-      const shouldResetPeer = !shouldPurgeAndReconnect && Boolean(peerJid) && peerCount >= peerThreshold;
-      if (shouldResetPeer) peerEvents.delete(peerJid);
-
-      return {
-        globalCount: globalEvents.length,
-        peerCount,
-        shouldUploadPreKeys,
-        shouldResetPeer,
-        shouldPurgeAndReconnect,
-      };
-    },
-    reset() {
-      peerEvents.clear();
-      globalEvents = [];
-    },
-  };
+export function buildGroupSenderKeyId(groupJid, signalAddressStr) {
+  if (typeof groupJid !== 'string' || !groupJid.endsWith('@g.us')) return null;
+  if (typeof signalAddressStr !== 'string' || !signalAddressStr.includes('.')) return null;
+  const dotIdx = signalAddressStr.lastIndexOf('.');
+  const senderId = signalAddressStr.slice(0, dotIdx);
+  const deviceId = signalAddressStr.slice(dotIdx + 1) || '0';
+  if (!senderId) return null;
+  return `${groupJid}::${senderId}::${deviceId}`;
 }
 
 /**
- * Filtra fallos de descifrado que NO implican una sesión Signal rota:
+ * Filtra fallos de descifrado que NO implican ninguna sesión rota ni requieren acción:
  *  - estados (`status@broadcast`) y canales (`@newsletter`) que expiran solos,
- *  - placeholders sin payload (`Message absent from node`), que Baileys reintenta aparte.
+ *  - placeholders sin payload (`Message absent from node`), que Baileys reintenta aparte,
+ *  - contadores ya consumidos / duplicados de red (`Key used already or never filled`,
+ *    `Received message with old counter`, `No sender message key found for iteration`),
+ *    que ocurren cuando WhatsApp reentrega una stanza ya descifrada.
  */
 export function isIgnorableDecryptFailure(info) {
   const remoteJid = String(info?.remoteJid || '');
@@ -325,12 +277,63 @@ export function isIgnorableDecryptFailure(info) {
   }
   const errorMessage = String(info?.errorMessage || '');
   if (errorMessage === 'Message absent from node') return true;
+  if (/key used already or never filled|received message with old counter|no sender message key found for iteration/i.test(errorMessage)) {
+    return true;
+  }
   return false;
 }
 
+/**
+ * Detecta ausencias normales de sesión o de `sender-key` de grupo:
+ *  - `No session found to decrypt message` / `No SenderKeyRecord found`: un miembro
+ *    habló en un grupo antes de que recibiéramos su `senderKeyDistributionMessage`.
+ *  - `No session record` / `No sessions available` / `No open session`: mensaje 1-a-1
+ *    sin sesión previa.
+ *
+ * En TODOS estos casos Baileys ya envía `<receipt type="retry">` automáticamente
+ * para que el remitente adjunte su `senderKeyDistributionMessage` o bundle PreKey.
+ * Borrar la sesión 1-a-1 del remitente (especialmente su `@lid`) o purgar
+ * `RikkaSession` es contraproducente porque destruye sesiones sanas y provoca
+ * tormentas de descifrado en cadena.
+ */
+export function isRoutineMissingSessionError(info) {
+  const msg = String(info?.errorMessage || '');
+  return /no session found to decrypt message|no senderkeyrecord found|no session record|no sessions available|no open session/i.test(msg);
+}
+
+/**
+ * Detecta errores reales de PreKey faltante/inválida en un `pkmsg` entrante.
+ * NOTA: `Key used already or never filled` es un `MessageCounterError` de
+ * ratchet duplicado, NO un error de PreKey.
+ */
 export function isPreKeyDecryptError(info) {
-  if (info?.isPreKeyError) return true;
-  return /prekey|key used already/i.test(String(info?.errorMessage || ''));
+  const msg = String(info?.errorMessage || '');
+  if (/key used already or never filled/i.test(msg)) return false;
+  if (/\bpre[-_\s]?key\b/i.test(msg)) return true;
+  return Boolean(info?.isPreKeyError && !msg);
+}
+
+/**
+ * Detecta un `sender-key` de grupo realmente corrupto en disco (firma o cifrado
+ * inválido en `GroupCipher`, distinto de la simple ausencia inicial de llave).
+ */
+export function isCorruptGroupSenderKeyError(info) {
+  const remoteJid = String(info?.remoteJid || '');
+  if (!remoteJid.endsWith('@g.us')) return false;
+  const msg = String(info?.errorMessage || '');
+  return /invalidmessageexception|invalid signature/i.test(msg);
+}
+
+/**
+ * Detecta una sesión Signal 1-a-1 realmente desincronizada (`Bad MAC`,
+ * `No matching sessions found for message`, etc.).
+ */
+export function isCorruptPeerSessionError(info) {
+  const msg = String(info?.errorMessage || '');
+  if (/bad mac|no matching sessions found|bad signature|corrupt/i.test(msg)) return true;
+  const remoteJid = String(info?.remoteJid || '');
+  if (!remoteJid.endsWith('@g.us') && /invalidmessageexception/i.test(msg)) return true;
+  return false;
 }
 
 export function isResettablePeerJid(jid) {
@@ -339,3 +342,146 @@ export function isResettablePeerJid(jid) {
   return true;
 }
 
+function pruneTimestampMap(map, windowMs, now, maxEntries = 300) {
+  if (map.size <= maxEntries) return;
+  for (const [k, v] of map) {
+    if (!v.length || now - v[v.length - 1] > windowMs) map.delete(k);
+  }
+}
+
+/**
+ * Rastrea fallos de descifrado (`messages.decrypt-failed`) en una ventana
+ * deslizante distinguiendo entre:
+ *  - ausencias normales de `sender-key`/sesión (Baileys las repara vía retry receipt),
+ *  - errores reales de PreKey (`uploadPreKeys`),
+ *  - corrupción real de un `sender-key` de grupo (`shouldResetGroupSenderKey`),
+ *  - corrupción real de una sesión 1-a-1 (`shouldResetPeer`).
+ *
+ * `enableGlobalPurge` está desactivado por defecto: tumbar el socket y borrar
+ * todos los `sender-key-*` / `session-*` cuando varios usuarios hablan en grupos
+ * destruye las llaves de todos los demás grupos y genera tormentas perpetuas.
+ */
+export function createDecryptFailureMonitor({
+  windowMs = 90_000,
+  peerThreshold = 3,
+  groupSenderThreshold = 3,
+  missingSessionLogThreshold = 3,
+  globalThreshold = 20,
+  purgeCooldownMs = 30 * 60 * 1000,
+  preKeyCooldownMs = 5 * 60 * 1000,
+  enableGlobalPurge = false,
+} = {}) {
+  const peerEvents = new Map();
+  const groupSenderEvents = new Map();
+  const missingSessionEvents = new Map();
+  let globalCorruptEvents = [];
+  let lastPurgeAt = 0;
+  let lastPreKeyUploadAt = 0;
+
+  return {
+    record(
+      { peerJid = '', remoteJid = '', errorMessage = '', isPreKeyError = false } = {},
+      now = Date.now(),
+    ) {
+      const info = { peerJid, remoteJid, errorMessage, isPreKeyError };
+      const routineMissingSession = isRoutineMissingSessionError(info);
+      const realPreKeyError = !routineMissingSession && isPreKeyDecryptError(info);
+      const corruptGroupSenderKey = !routineMissingSession && isCorruptGroupSenderKeyError(info);
+      const corruptPeerSession = !routineMissingSession
+        && !corruptGroupSenderKey
+        && (isCorruptPeerSessionError(info) || !errorMessage);
+
+      const shouldUploadPreKeys = realPreKeyError && (now - lastPreKeyUploadAt >= preKeyCooldownMs);
+      if (shouldUploadPreKeys) lastPreKeyUploadAt = now;
+
+      // Ausencia inicial de sesión / sender-key: Baileys ya pidió retry con llaves.
+      // No tocar sesiones 1-a-1 ni inflar contadores de corrupción; avisar en log
+      // solo si el mismo remitente sigue sin recuperarse tras varios intentos.
+      if (routineMissingSession) {
+        const missKey = `${remoteJid || 'chat'}|${peerJid || 'unknown'}`;
+        const list = (missingSessionEvents.get(missKey) || []).filter((ts) => now - ts <= windowMs);
+        list.push(now);
+        missingSessionEvents.set(missKey, list);
+        pruneTimestampMap(missingSessionEvents, windowMs, now);
+        return {
+          globalCount: globalCorruptEvents.length,
+          peerCount: 0,
+          missingSessionCount: list.length,
+          routineMissingSession: true,
+          shouldLog: list.length >= missingSessionLogThreshold,
+          shouldUploadPreKeys: false,
+          shouldResetPeer: false,
+          shouldResetGroupSenderKey: false,
+          shouldPurgeAndReconnect: false,
+        };
+      }
+
+      if (corruptPeerSession || corruptGroupSenderKey) {
+        globalCorruptEvents = globalCorruptEvents.filter((ts) => now - ts <= windowMs);
+        globalCorruptEvents.push(now);
+      }
+
+      let groupSenderCount = 0;
+      if (corruptGroupSenderKey && remoteJid && peerJid) {
+        const groupKey = `${remoteJid}|${peerJid}`;
+        const list = (groupSenderEvents.get(groupKey) || []).filter((ts) => now - ts <= windowMs);
+        list.push(now);
+        groupSenderEvents.set(groupKey, list);
+        groupSenderCount = list.length;
+        pruneTimestampMap(groupSenderEvents, windowMs, now);
+      }
+
+      let peerCount = 0;
+      if (corruptPeerSession && peerJid) {
+        const list = (peerEvents.get(peerJid) || []).filter((ts) => now - ts <= windowMs);
+        list.push(now);
+        peerEvents.set(peerJid, list);
+        peerCount = list.length;
+        pruneTimestampMap(peerEvents, windowMs, now);
+      }
+
+      const shouldPurgeAndReconnect = Boolean(enableGlobalPurge)
+        && globalCorruptEvents.length >= globalThreshold
+        && (now - lastPurgeAt >= purgeCooldownMs);
+      if (shouldPurgeAndReconnect) {
+        lastPurgeAt = now;
+        globalCorruptEvents = [];
+        peerEvents.clear();
+        groupSenderEvents.clear();
+      }
+
+      const shouldResetGroupSenderKey = !shouldPurgeAndReconnect
+        && corruptGroupSenderKey
+        && groupSenderCount >= groupSenderThreshold;
+      if (shouldResetGroupSenderKey) {
+        groupSenderEvents.delete(`${remoteJid}|${peerJid}`);
+      }
+
+      const shouldResetPeer = !shouldPurgeAndReconnect
+        && corruptPeerSession
+        && Boolean(peerJid)
+        && peerCount >= peerThreshold;
+      if (shouldResetPeer) {
+        peerEvents.delete(peerJid);
+      }
+
+      return {
+        globalCount: globalCorruptEvents.length,
+        peerCount,
+        missingSessionCount: 0,
+        routineMissingSession: false,
+        shouldLog: true,
+        shouldUploadPreKeys,
+        shouldResetPeer,
+        shouldResetGroupSenderKey,
+        shouldPurgeAndReconnect,
+      };
+    },
+    reset() {
+      peerEvents.clear();
+      groupSenderEvents.clear();
+      missingSessionEvents.clear();
+      globalCorruptEvents = [];
+    },
+  };
+}

@@ -775,42 +775,16 @@ async function scrapeServidores(epUrl) {
   const { data } = await axios.get(epUrl, { headers: { ...HEADERS, Referer: TIOANIME_URL }, timeout: 15000 })
   const $    = cheerio.load(data)
   const srvs = []
-  const slugMatch = epUrl.match(/\/ver\/(.+)$/)
-  const epSlug    = slugMatch?.[1]?.replace(/\/$/, '') || ''
 
-  if (epSlug) {
-    try {
-      const apiUrl = `${TIOANIME_URL}/api/download?episode=${epSlug}`
-      const apiRes = await axios.get(apiUrl, {
-        headers: { ...HEADERS, Referer: epUrl, 'X-Requested-With': 'XMLHttpRequest' },
-        timeout: 12000,
-      })
-      const descargas = Array.isArray(apiRes.data) ? apiRes.data : (apiRes.data?.downloads || apiRes.data?.data || [])
-      for (const d of descargas) {
-        const url    = d.url || d.link || d.href || ''
-        const nombre = (d.server || d.name || d.label || '').toLowerCase()
-        if (!url.startsWith('http') || srvs.find(s => s.url === url)) continue
-        const sinSoporte = url.includes('hqq.tv') || url.includes('netu.tv') || url.includes('netu.ac')
-        if (sinSoporte) continue
-        const servidor = detectarServidor(url, nombre)
-        if (!servidor || !TIO_SERVIDORES.includes(servidor)) continue
-        srvs.push({ nombre: servidor, url, directo: servidor === 'mega' })
-      }
-    } catch (err) {
-      if (err.response?.status === 404) {
-        console.warn(`[tioanime-notify] API de descargas TioAnime devolvió 404 para ${epUrl}; se probará la extracción desde la página del episodio.`)
-      } else {
-        console.error(`[tioanime-notify] API de servidores TioAnime — ${epUrl}: ${err.message}`)
-      }
-    }
-  }
-
+  // 1) Extraer primero de la propia página HTML (`a[href]` + `var videos`):
+  // TioAnime incrusta todos los servidores ahí y `/api/download` ya no existe
+  // (devolvía 404 en cada episodio).
   $('a[href]').each((_, el) => {
     const href  = $(el).attr('href') || ''
     if (!href.startsWith('http')) return
     const servidor    = detectarServidor(href, $(el).text())
     const esTio       = TIO_SERVIDORES.includes(servidor)
-    const sinSoporte  = href.includes('hqq.tv') || href.includes('netu.tv')
+    const sinSoporte  = href.includes('hqq.tv') || href.includes('netu.tv') || href.includes('netu.ac')
     if (sinSoporte || !esTio) return
     if (!srvs.find(s => s.url === href)) {
       const label = $(el).text().trim().toLowerCase()
@@ -844,13 +818,41 @@ async function scrapeServidores(epUrl) {
           const nom = (item?.title || item?.label || item?.server || '').toLowerCase()
           if (!url.startsWith('http') || srvs.find(s => s.url === url)) continue
           const servidor   = detectarServidor(url, nom)
-          const sinSoporte = url.includes('hqq.tv') || url.includes('netu.tv')
+          const sinSoporte = url.includes('hqq.tv') || url.includes('netu.tv') || url.includes('netu.ac')
           if (sinSoporte || !TIO_SERVIDORES.includes(servidor)) continue
           srvs.push({ nombre: servidor, url, directo: servidor === 'mega' })
         }
       } catch (_) {}
     }
   })
+
+  // 2) Respaldo silencioso a `/api/download` únicamente si el HTML no trajo ningún servidor compatible.
+  if (srvs.length === 0) {
+    const slugMatch = epUrl.match(/\/ver\/(.+)$/)
+    const epSlug    = slugMatch?.[1]?.replace(/\/$/, '') || ''
+    if (epSlug) {
+      try {
+        const apiUrl = `${TIOANIME_URL}/api/download?episode=${encodeURIComponent(epSlug)}`
+        const apiRes = await axios.get(apiUrl, {
+          headers: { ...HEADERS, Referer: epUrl, 'X-Requested-With': 'XMLHttpRequest' },
+          timeout: 8000,
+        })
+        const descargas = Array.isArray(apiRes.data) ? apiRes.data : (apiRes.data?.downloads || apiRes.data?.data || [])
+        for (const d of descargas) {
+          const url    = d.url || d.link || d.href || ''
+          const nombre = (d.server || d.name || d.label || '').toLowerCase()
+          if (!url.startsWith('http') || srvs.find(s => s.url === url)) continue
+          const sinSoporte = url.includes('hqq.tv') || url.includes('netu.tv') || url.includes('netu.ac')
+          if (sinSoporte) continue
+          const servidor = detectarServidor(url, nombre)
+          if (!servidor || !TIO_SERVIDORES.includes(servidor)) continue
+          srvs.push({ nombre: servidor, url, directo: servidor === 'mega' })
+        }
+      } catch (_) {
+        // `/api/download` está retirado en tioanime.com (404): ignorar en silencio.
+      }
+    }
+  }
 
   if (srvs.length === 0) {
     $('iframe[src]').each((_, el) => {
@@ -1026,7 +1028,7 @@ async function descargarMega(megaUrl, outputDir, fileName) {
       throw new Error('Mega: los enlaces de carpetas no están soportados')
     }
 
-    const match = raw.match(/\/\/(?:www\.)?mega\.(?:nz|co\.nz)\/(?:file|embed)\/([A-Za-z0-9_-]{8,})[#!]([A-Za-z0-9_-]{20,})/i) ||
+    const match = raw.match(/\/\/(?:www\.)?mega\.(?:nz|co\.nz)\/(?:file|embed)\/!?([A-Za-z0-9_-]{8,})[#!]([A-Za-z0-9_-]{20,})/i) ||
       raw.match(/#!?([A-Za-z0-9_-]{8,})!([A-Za-z0-9_-]{20,})/i)
     if (!match) throw new Error('Mega: enlace sin ID o clave de archivo')
     return `https://mega.nz/file/${match[1]}#${match[2]}`

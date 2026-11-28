@@ -1,17 +1,20 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
+import os from 'os'
 import { join, dirname } from 'path'
 import { fileURLToPath } from 'url'
 import { randomUUID } from 'crypto'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
+const IS_TEST_CONTEXT = Boolean(process.env.NODE_TEST_CONTEXT)
 const TMP_DIR   = join(__dirname, '../tmp/cr-notify')
 const DB_PATH   = join(TMP_DIR, 'crunchyroll-seen.json')
 const CFG_PATH  = join(TMP_DIR, 'crunchyroll-cfg.json')
+const CRED_CACHE_PATH = join(TMP_DIR, 'crunchyroll-creds-cache.json')
 const LOCAL_CREDENTIALS_PATH = join(__dirname, 'credentials.tv.json')
 
 if (!existsSync(TMP_DIR)) mkdirSync(TMP_DIR, { recursive: true })
 try { chmodSync(TMP_DIR, 0o700) } catch {}
-for (const sensitivePath of [DB_PATH, CFG_PATH, LOCAL_CREDENTIALS_PATH]) {
+for (const sensitivePath of [DB_PATH, CFG_PATH, CRED_CACHE_PATH, LOCAL_CREDENTIALS_PATH]) {
   if (existsSync(sensitivePath)) {
     try { chmodSync(sensitivePath, 0o600) } catch {}
   }
@@ -19,15 +22,21 @@ for (const sensitivePath of [DB_PATH, CFG_PATH, LOCAL_CREDENTIALS_PATH]) {
 
 const CR_BASE    = 'https://www.crunchyroll.com'
 const CR_BETA    = 'https://beta-api.crunchyroll.com'
-const CR_AUTH    = `${CR_BASE}/auth/v1/token`
+const CR_AUTH_ENDPOINTS = [`${CR_BETA}/auth/v1/token`, `${CR_BASE}/auth/v1/token`]
 const CR_RSS     = 'https://feeds.feedburner.com/crunchyroll/rss/anime'
 
-const CREDENTIALS_URL = 'https://raw.githubusercontent.com/vitalygashkov/crextractor/refs/heads/main/credentials.tv.json'
 const CRUNCHYROLL_RS_ARTIFACTS = 'https://raw.githubusercontent.com/crunchy-labs/artifacts/main/credentials.json'
+const CREDENTIALS_TV_URL = 'https://raw.githubusercontent.com/vitalygashkov/crextractor/refs/heads/main/credentials.tv.json'
+const CREDENTIALS_MOBILE_URL = 'https://raw.githubusercontent.com/vitalygashkov/crextractor/refs/heads/main/credentials.mobile.json'
 
-const BASIC_ANON_FALLBACK = 'Basic bmR0aTZicXlqcm9wNXZnZjF0dnU6elpIcS00SEJJVDlDb2FMcnBPREJjRVRCTUNHai1QNlg='
-const BASIC_AUTH_FALLBACK = 'Basic eTJhcnZqYjBoMHJndnRpemxvdnk6SlZWdndkSXBYdnhVLXFJQnZUMU04b1FUcjFxbFFKWDI='
-const CR_UA_FALLBACK = 'Crunchyroll/ANDROIDTV/3.76.0_22366 (Android 16; en-US; sdk_gphone64_x86_64)'
+// Respaldo actualizado a Crunchyroll Android TV v3.81.0 (build 22375) + cliente Web para etp_rt.
+const FALLBACK_CLIENT_ID = 'szrlf8xrlwge22mym1zg'
+const FALLBACK_CLIENT_SECRET = 'G0IDpzhSwICbTYDiS2dGMwicTw8eUMI0'
+const BASIC_ANON_FALLBACK = 'Basic c3pybGY4eHJsd2dlMjJteW0xemc6RzBJRHB6aFN3SUNiVFlEaVMyZEdNd2ljVHc4ZVVNSTA='
+const BASIC_AUTH_FALLBACK = BASIC_ANON_FALLBACK
+const WEB_BASIC_AUTH = 'Basic bm9haWhkZXZtXzZpeWcwYThsMHE6'
+const CR_UA_FALLBACK = 'Crunchyroll/ANDROIDTV/3.81.0_22375 (Android 16; en-US; sdk_gphone64_x86_64)'
+const CR_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36'
 
 function envNum(name, def, min = 0) {
   const raw = process.env[name]
@@ -41,6 +50,7 @@ const SEND_DELAY_MS     = envNum('CR_SEND_DELAY_MS', 1000, 0)
 const BROWSE_TIMEOUT_MS = envNum('CR_BROWSE_TIMEOUT_MS', 20000, 1000)
 
 let DEVICE_ID = (() => {
+  if (IS_TEST_CONTEXT) return randomUUID()
   try {
     const cfg = loadCfg()
     if (cfg.deviceId) return cfg.deviceId
@@ -56,6 +66,7 @@ let DEVICE_ID = (() => {
 const ANON_ETP_ID = randomUUID()
 
 const DEVICE_TYPE = 'ANDROIDTV'
+const DEVICE_NAME = 'emu64xa'
 const MAX_SEEN    = 500
 const CREDENTIAL_CACHE_MS = 6 * 60 * 60_000
 const CREDENTIAL_RETRY_MS = 15 * 60_000
@@ -64,6 +75,8 @@ const HEALTH_INTERVAL_MS = 30 * 60_000
 
 let BASIC_ANON = BASIC_ANON_FALLBACK
 let BASIC_AUTH = BASIC_AUTH_FALLBACK
+let CLIENT_ID = FALLBACK_CLIENT_ID
+let CLIENT_SECRET = FALLBACK_CLIENT_SECRET
 let CR_UA = CR_UA_FALLBACK
 let _credCache = { exp: 0, source: 'fallback', lastError: null }
 let _credRefresh = null
@@ -77,7 +90,7 @@ function writeJsonAtomic(path, value) {
   renameSync(tmp, path)
 }
 
-function isValidBasicCredential(value) {
+export function isValidBasicCredential(value) {
   if (typeof value !== 'string' || !/^Basic [A-Za-z0-9+/]+={0,2}$/.test(value) || value.length > 512) return false
   try {
     const decoded = Buffer.from(value.slice(6), 'base64').toString('utf8')
@@ -86,14 +99,34 @@ function isValidBasicCredential(value) {
   } catch { return false }
 }
 
-function parseClientVersion(value) {
-  if (typeof value !== 'string' || value.length > 48) return null
-  const match = value.match(/^((?:\d+\.){1,3}\d+) \((\d{3,8})\)$/)
-  return match ? { version: match[1], build: match[2] } : null
+export function extractBasicClientPair(basicHeader) {
+  if (!isValidBasicCredential(basicHeader)) return null
+  try {
+    const decoded = Buffer.from(basicHeader.slice(6), 'base64').toString('utf8')
+    const separator = decoded.indexOf(':')
+    if (separator <= 0 || separator >= decoded.length - 1) return null
+    return {
+      clientId: decoded.slice(0, separator),
+      clientSecret: decoded.slice(separator + 1),
+    }
+  } catch {
+    return null
+  }
 }
 
-function buildUserAgent(version, build) {
-  return `Crunchyroll/ANDROIDTV/${version}_${build} (Android 16; en-US; sdk_gphone64_x86_64)`
+function parseClientVersion(value, versionCode = null) {
+  if (typeof value !== 'string' || !value.trim() || value.length > 48) return null
+  const trimmed = value.trim()
+  const parenMatch = trimmed.match(/^((?:\d+\.){1,3}\d+)\s*\((\d{2,10})\)$/)
+  if (parenMatch) return { version: parenMatch[1], build: parenMatch[2] }
+  const plainMatch = trimmed.match(/^((?:\d+\.){1,3}\d+)(?:[_-](\d{2,10}))?$/)
+  if (!plainMatch) return null
+  const build = plainMatch[2] || (versionCode && /^\d{2,10}$/.test(String(versionCode).trim()) ? String(versionCode).trim() : null)
+  return build ? { version: plainMatch[1], build } : null
+}
+
+function buildUserAgent(version, build, platform = 'ANDROIDTV') {
+  return `Crunchyroll/${platform}/${version}_${build} (Android 16; en-US; sdk_gphone64_x86_64)`
 }
 
 function buildBasicAuth(clientId, clientSecret) {
@@ -102,6 +135,75 @@ function buildBasicAuth(clientId, clientSecret) {
   if (/[\u0000-\u001f\u007f]/.test(clientId + clientSecret)) return null
   const b64 = 'Basic ' + Buffer.from(`${clientId}:${clientSecret}`).toString('base64')
   return isValidBasicCredential(b64) ? b64 : null
+}
+
+/**
+ * Normaliza tanto el esquema de `crunchy-labs/artifacts` (`{ android_tv: { client_id, client_secret, basic_auth_token, version, version_code } }`)
+ * como el de `vitalygashkov/crextractor` (`{ version: "3.76.0 (22366)", id, secret, encoded, authorization }`).
+ */
+export function parseCrunchyrollCredentialsPayload(credentials) {
+  if (!credentials || typeof credentials !== 'object') {
+    throw new Error('JSON de credenciales vacío')
+  }
+
+  // Esquema crunchy-labs/artifacts (crunchyroll-rs): { android_tv: {...}, android_phone: {...} }
+  const profileEntry = credentials.android_tv
+    ? { data: credentials.android_tv, platform: 'ANDROIDTV' }
+    : credentials.android_phone
+      ? { data: credentials.android_phone, platform: 'ANDROID' }
+      : null
+
+  if (profileEntry && typeof profileEntry.data === 'object') {
+    const p = profileEntry.data
+    const client = parseClientVersion(p.version, p.version_code || p.build)
+    if (!client) throw new Error('versión inválida')
+    const rawToken = typeof p.basic_auth_token === 'string' && p.basic_auth_token.trim()
+      ? (p.basic_auth_token.trim().startsWith('Basic ') ? p.basic_auth_token.trim() : `Basic ${p.basic_auth_token.trim()}`)
+      : null
+    const fromPair = buildBasicAuth(p.client_id || p.id, p.client_secret || p.secret)
+    const authorization = isValidBasicCredential(rawToken) ? rawToken : fromPair
+    if (!isValidBasicCredential(authorization)) throw new Error('authorization inválida')
+    const pair = extractBasicClientPair(authorization)
+    return {
+      authorization,
+      basicAuth: fromPair || authorization,
+      clientId: p.client_id || p.id || pair?.clientId || '',
+      clientSecret: p.client_secret || p.secret || pair?.clientSecret || '',
+      client,
+      platform: profileEntry.platform,
+    }
+  }
+
+  // Esquema crextractor / archivo local plano: { version, id/client_id, secret/client_secret, encoded, authorization }
+  const client = parseClientVersion(credentials.version, credentials.version_code || credentials.build)
+  if (!client) throw new Error('versión inválida')
+  const fromEncoded = typeof credentials.encoded === 'string' && credentials.encoded.trim()
+    ? `Basic ${credentials.encoded.trim()}`
+    : null
+  const fromPair = buildBasicAuth(credentials.client_id || credentials.id, credentials.client_secret || credentials.secret)
+  const candidateAuth = [credentials.authorization, fromEncoded, fromPair].find(isValidBasicCredential) || null
+  if (!candidateAuth) throw new Error('authorization inválida')
+  const pair = extractBasicClientPair(candidateAuth)
+  return {
+    authorization: candidateAuth,
+    basicAuth: fromPair || candidateAuth,
+    clientId: credentials.client_id || credentials.id || pair?.clientId || '',
+    clientSecret: credentials.client_secret || credentials.secret || pair?.clientSecret || '',
+    client,
+    platform: credentials.platform === 'ANDROID' ? 'ANDROID' : 'ANDROIDTV',
+  }
+}
+
+/**
+ * Detecta y extrae un token `etp_rt` de navegador/AniDL (`<uuid>` o `etp_rt=<uuid>`).
+ */
+export function extractEtpRtToken(rawInput) {
+  const trimmed = String(rawInput || '').trim()
+  if (!trimmed) return null
+  const cookieMatch = trimmed.match(/(?:^|;\s*)etp_rt=([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:;|$)/i)
+  if (cookieMatch) return cookieMatch[1]
+  if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(trimmed)) return trimmed
+  return null
 }
 
 let _lockChain = Promise.resolve()
@@ -115,87 +217,100 @@ async function withGlobalLock(fn) {
 
 async function fetchCredentialsFrom(url) {
   const res = await fetch(url, {
-    headers: { Accept: 'application/json' },
-    redirect: 'error',
-    signal: AbortSignal.timeout(5_000),
+    headers: { Accept: 'application/json', 'User-Agent': CR_WEB_UA },
+    redirect: 'follow',
+    signal: AbortSignal.timeout(10_000),
   })
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   const raw = await res.text()
-  if (raw.length > 32 * 1024) throw new Error('respuesta demasiado grande')
-  const credentials = JSON.parse(raw)
-  const authorization = credentials?.authorization
-  const client = parseClientVersion(credentials?.version)
-  if (!isValidBasicCredential(authorization)) throw new Error('authorization inválida')
-  if (!client) throw new Error('versión inválida')
-  const basicAuth = buildBasicAuth(credentials?.client_id, credentials?.client_secret)
-  return { authorization, client, basicAuth }
+  if (raw.length > 64 * 1024) throw new Error('respuesta demasiado grande')
+  return parseCrunchyrollCredentialsPayload(JSON.parse(raw))
 }
 
-function applyCredentials(authorization, client, basicAuth) {
-  BASIC_ANON = authorization
-  if (basicAuth) BASIC_AUTH = basicAuth
-  CR_UA = buildUserAgent(client.version, client.build)
+function applyCredentials(parsed) {
+  BASIC_ANON = parsed.authorization
+  BASIC_AUTH = parsed.basicAuth || parsed.authorization
+  if (parsed.clientId) CLIENT_ID = parsed.clientId
+  if (parsed.clientSecret) CLIENT_SECRET = parsed.clientSecret
+  CR_UA = buildUserAgent(parsed.client.version, parsed.client.build, parsed.platform || 'ANDROIDTV')
 }
 
-async function refreshCredentials() {
+function saveCachedRemoteCredentials(parsed, source) {
+  if (IS_TEST_CONTEXT) return
+  try {
+    writeJsonAtomic(CRED_CACHE_PATH, {
+      version: `${parsed.client.version} (${parsed.client.build})`,
+      client_id: parsed.clientId,
+      client_secret: parsed.clientSecret,
+      authorization: parsed.authorization,
+      platform: parsed.platform || 'ANDROIDTV',
+      source,
+      savedAt: Date.now(),
+    })
+  } catch {}
+}
+
+async function refreshCredentials(force = false) {
   if (_credRefresh) return _credRefresh
-  if (_credCache.exp && Date.now() < _credCache.exp) return
+  if (!force && _credCache.exp && Date.now() < _credCache.exp) return
 
   _credRefresh = (async () => {
-    try {
-      const { authorization, client, basicAuth } = await fetchCredentialsFrom(CREDENTIALS_URL)
-      applyCredentials(authorization, client, basicAuth)
-      _credCache = { exp: Date.now() + CREDENTIAL_CACHE_MS, source: 'crextractor', lastError: null }
-      console.log(`[CR-Notify] Credenciales desde crextractor (v${client.version}, build ${client.build}).`)
-      return
-    } catch (err) {
-      console.warn(`[CR-Notify] crextractor falló: ${err.message}. Probando crunchyroll-rs...`)
-      _credCache.lastError = `crextractor: ${err.message}`
-    }
+    const remoteSources = [
+      { name: 'crunchyroll-rs', url: CRUNCHYROLL_RS_ARTIFACTS },
+      { name: 'crextractor-tv', url: CREDENTIALS_TV_URL },
+      { name: 'crextractor-mobile', url: CREDENTIALS_MOBILE_URL },
+    ]
+    const errors = []
 
-    try {
-      const { authorization, client, basicAuth } = await fetchCredentialsFrom(CRUNCHYROLL_RS_ARTIFACTS)
-      applyCredentials(authorization, client, basicAuth)
-      _credCache = { exp: Date.now() + CREDENTIAL_CACHE_MS, source: 'crunchyroll-rs', lastError: null }
-      console.log(`[CR-Notify] Credenciales desde crunchyroll-rs (v${client.version}, build ${client.build}).`)
-      return
-    } catch (err) {
-      console.warn(`[CR-Notify] crunchyroll-rs falló: ${err.message}. Probando archivo local...`)
-      _credCache.lastError = `crunchyroll-rs: ${err.message}`
-    }
-
-    try {
-      if (existsSync(LOCAL_CREDENTIALS_PATH)) {
-        const raw = readFileSync(LOCAL_CREDENTIALS_PATH, 'utf-8')
-        const credentials = JSON.parse(raw)
-        const authorization = credentials?.authorization
-        const client = parseClientVersion(credentials?.version)
-        const basicAuth = buildBasicAuth(credentials?.client_id, credentials?.client_secret)
-        if (isValidBasicCredential(authorization) && client) {
-          applyCredentials(authorization, client, basicAuth)
-          _credCache = { exp: Date.now() + CREDENTIAL_CACHE_MS, source: 'local', lastError: null }
-          console.log(`[CR-Notify] Credenciales locales cargadas (v${client.version}).`)
-          return
-        }
+    for (const src of remoteSources) {
+      try {
+        const parsed = await fetchCredentialsFrom(src.url)
+        applyCredentials(parsed)
+        saveCachedRemoteCredentials(parsed, src.name)
+        _credCache = { exp: Date.now() + CREDENTIAL_CACHE_MS, source: src.name, lastError: null }
+        console.log(`[CR-Notify] Credenciales desde ${src.name} (v${parsed.client.version}, build ${parsed.client.build}).`)
+        return
+      } catch (err) {
+        errors.push(`${src.name}: ${err.message}`)
+        console.log(`[CR-Notify] Fuente ${src.name} no disponible (${err.message}); probando respaldo...`)
       }
-    } catch (localErr) {
-      console.warn(`[CR-Notify] Archivo local falló: ${localErr.message}`)
-      _credCache.lastError = `local: ${localErr.message}`
     }
 
+    for (const [localName, filePath] of [['local', LOCAL_CREDENTIALS_PATH], ['disk-cache', CRED_CACHE_PATH]]) {
+      try {
+        if (!existsSync(filePath)) continue
+        const parsed = parseCrunchyrollCredentialsPayload(JSON.parse(readFileSync(filePath, 'utf-8')))
+        applyCredentials(parsed)
+        _credCache = {
+          exp: Date.now() + CREDENTIAL_CACHE_MS,
+          source: localName,
+          lastError: errors.join(' | ') || null,
+        }
+        console.log(`[CR-Notify] Credenciales cargadas desde ${localName} (v${parsed.client.version}, build ${parsed.client.build}).`)
+        return
+      } catch (localErr) {
+        errors.push(`${localName}: ${localErr.message}`)
+      }
+    }
+
+    const combinedError = errors.join(' | ')
+    _credCache.lastError = combinedError || null
     const sourceIsFallback = _credCache.source === 'fallback' || _credCache.source === 'stale'
     if (sourceIsFallback || !isValidBasicCredential(BASIC_ANON)) {
       BASIC_ANON = BASIC_ANON_FALLBACK
+      BASIC_AUTH = BASIC_AUTH_FALLBACK
+      CLIENT_ID = FALLBACK_CLIENT_ID
+      CLIENT_SECRET = FALLBACK_CLIENT_SECRET
       CR_UA = CR_UA_FALLBACK
       _credCache = {
         exp: Date.now() + CREDENTIAL_RETRY_MS,
         source: 'fallback',
-        lastError: _credCache.lastError,
+        lastError: combinedError || null,
       }
-      console.warn('[CR-Notify] Usando credenciales de respaldo final (fallback).')
+      console.log(`[CR-Notify] Usando credenciales AndroidTV integradas v3.81.0 (${combinedError || 'sin red'}).`)
     } else {
       _credCache.exp = Date.now() + CREDENTIAL_RETRY_MS
-      console.warn('[CR-Notify] Fuentes remotas fallaron; conservando credencial previa y reintentando pronto.')
+      console.log('[CR-Notify] Fuentes remotas no respondieron; se conserva la credencial activa y se reintentará pronto.')
     }
   })().finally(() => {
     _credRefresh = null
@@ -233,11 +348,52 @@ async function preLogin(force = false) {
   if (!force && _cookies && Date.now() < _cookiesExp) return
   await refreshCredentials()
   try {
-    const res = await fetch(CR_BASE, { headers: { 'User-Agent': CR_UA }, signal: AbortSignal.timeout(15_000) })
+    const res = await fetch(CR_BASE, { headers: { 'User-Agent': CR_UA }, signal: AbortSignal.timeout(10_000) })
     const raw = res.headers.getSetCookie?.() || []
     _cookies = raw.map(c => c.split(';')[0]).join('; ')
     _cookiesExp = Date.now() + COOKIE_TTL
   } catch {}
+}
+
+/**
+ * Envía una solicitud OAuth probando primero `beta-api.crunchyroll.com/auth/v1/token`
+ * (sin bloqueo Cloudflare de `www.crunchyroll.com`) y luego `www.crunchyroll.com/auth/v1/token`.
+ */
+async function postAuthToken(formParams, { authorization, userAgent = CR_UA, extraCookies = '', timeoutMs = 15_000 } = {}) {
+  const cookieHeader = [extraCookies, _cookies].filter(Boolean).join('; ')
+  let lastRes = null
+  let lastErr = null
+
+  for (const endpoint of CR_AUTH_ENDPOINTS) {
+    try {
+      const headers = {
+        'Authorization': authorization,
+        'Accept': 'application/json',
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        'User-Agent': userAgent,
+        'ETP-Anonymous-ID': ANON_ETP_ID,
+      }
+      if (cookieHeader) headers['Cookie'] = cookieHeader
+
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: new URLSearchParams(formParams).toString(),
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+      lastRes = res
+      // Si respondió 200 o un 400/401 de OAuth JSON real (no un HTML 403 de Cloudflare), usar esta respuesta.
+      const ct = String(res.headers.get('content-type') || '').toLowerCase()
+      if (res.ok || ((res.status === 400 || res.status === 401) && ct.includes('json'))) {
+        return res
+      }
+    } catch (err) {
+      lastErr = err
+    }
+  }
+
+  if (lastRes) return lastRes
+  throw lastErr || new Error('No se pudo conectar con el servidor de autenticación de Crunchyroll')
 }
 
 let _token = null, _tokenExp = 0
@@ -245,36 +401,33 @@ let _token = null, _tokenExp = 0
 async function getAnonToken() {
   if (_token && Date.now() < _tokenExp - 30_000) return _token
   await refreshCredentials()
-  await preLogin()
 
-  const doRequest = () => fetch(CR_AUTH, {
-    method: 'POST',
-    headers: {
-      'Authorization': BASIC_ANON,
-      'Content-Type': 'application/x-www-form-urlencoded',
-      'User-Agent': CR_UA,
-      'ETP-Anonymous-ID': ANON_ETP_ID,
-      'Cookie': _cookies,
-    },
-    body: new URLSearchParams({ grant_type: 'client_id', scope: 'offline_access', device_id: DEVICE_ID, device_type: DEVICE_TYPE }).toString(),
-    signal: AbortSignal.timeout(15_000),
+  const buildAnonParams = () => ({
+    grant_type: 'client_id',
+    scope: 'offline_access',
+    client_id: CLIENT_ID,
+    client_secret: CLIENT_SECRET,
+    device_id: DEVICE_ID,
+    device_name: DEVICE_NAME,
+    device_type: DEVICE_TYPE,
   })
 
-  let res = await doRequest()
+  let res = await postAuthToken(buildAnonParams(), { authorization: BASIC_ANON })
 
   if (!res.ok) {
     const raw = await res.text().catch(() => '')
-    const isClientInactive = res.status === 401 && /client_inactive|invalid_client|invalid_grant/i.test(raw)
+    const isClientInactive = (res.status === 401 || res.status === 400)
+      && /client_inactive|invalid_client|invalid_grant|unauthorized/i.test(raw)
 
     if (isClientInactive) {
-      console.warn('[CR-Notify] Credenciales inactivas. Forzando refresh de todas las fuentes...')
+      console.log('[CR-Notify] Credencial anónima rechazada; forzando recarga de fuentes remotas...')
       _credCache.exp = 0
       _credCache.source = 'stale'
       _cookiesExp = 0
       try {
-        await refreshCredentials()
+        await refreshCredentials(true)
         await preLogin(true)
-        res = await doRequest()
+        res = await postAuthToken(buildAnonParams(), { authorization: BASIC_ANON })
       } catch (refreshErr) {
         console.error('[CR-Notify] Refresh de emergencia falló:', refreshErr.message)
       }
@@ -288,44 +441,189 @@ async function getAnonToken() {
 
   const data = await res.json()
   _token = data.access_token
-  _tokenExp = Date.now() + (data.expires_in || 300) * 1000
+  _tokenExp = Date.now() + (data.expires_in || 3600) * 1000
   return _token
 }
 
-async function loginWithAccount(email, password) {
-  await preLogin()
-  const body = new URLSearchParams({ grant_type: 'password', username: email, password, scope: 'offline_access', device_id: DEVICE_ID, device_type: DEVICE_TYPE })
-  const res  = await fetch(CR_AUTH, {
-    method: 'POST',
-    headers: { 'Authorization': BASIC_AUTH, 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': CR_UA, 'ETP-Anonymous-ID': ANON_ETP_ID, 'Cookie': _cookies },
-    body: body.toString(), signal: AbortSignal.timeout(20_000),
+async function loginWithEtpRtToken(rawToken) {
+  const etpRt = extractEtpRtToken(rawToken)
+  if (!etpRt) throw new Error('Token etp_rt inválido (debe tener formato UUID).')
+  const res = await postAuthToken(
+    {
+      device_id: DEVICE_ID,
+      device_type: 'Firefox on Windows',
+      grant_type: 'etp_rt_cookie',
+    },
+    {
+      authorization: WEB_BASIC_AUTH,
+      userAgent: CR_WEB_UA,
+      extraCookies: `etp_rt=${etpRt}`,
+      timeoutMs: 20_000,
+    },
+  )
+  if (!res.ok) {
+    const e = await res.json().catch(() => ({}))
+    throw new Error(e.error_description || e.error || `HTTP ${res.status}`)
+  }
+  const data = await res.json()
+  const cfg = loadCfg()
+  Object.assign(cfg, {
+    accessToken: data.access_token,
+    refreshToken: data.refresh_token || etpRt,
+    authGrantMode: 'etp_rt_cookie',
+    tokenExp: Date.now() + (data.expires_in || 300) * 1000,
+    accountId: data.account_id || null,
+    loggedIn: true,
   })
-  if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(e.error_description || e.error || `HTTP ${res.status}`) }
+  saveCfg(cfg)
+  _token = data.access_token
+  _tokenExp = cfg.tokenExp
+  return data
+}
+
+async function loginWithAccount(emailOrToken, password) {
+  const maybeEtpRt = !password ? extractEtpRtToken(emailOrToken) : extractEtpRtToken(`${emailOrToken} ${password}`)
+  if (maybeEtpRt) return loginWithEtpRtToken(maybeEtpRt)
+
+  await refreshCredentials()
+  const res = await postAuthToken(
+    {
+      grant_type: 'password',
+      username: emailOrToken,
+      password,
+      scope: 'offline_access',
+      client_id: CLIENT_ID,
+      client_secret: CLIENT_SECRET,
+      device_id: DEVICE_ID,
+      device_name: DEVICE_NAME,
+      device_type: DEVICE_TYPE,
+    },
+    { authorization: BASIC_AUTH, timeoutMs: 20_000 },
+  )
+  if (!res.ok) {
+    const e = await res.json().catch(() => ({}))
+    const reason = e.error_description || e.error || `HTTP ${res.status}`
+    throw new Error(`${reason} (también puedes usar .crlogin <etp_rt> desde las cookies del navegador)`)
+  }
   const data = await res.json()
   const cfg  = loadCfg()
-  Object.assign(cfg, { accessToken: data.access_token, refreshToken: data.refresh_token || null, tokenExp: Date.now() + (data.expires_in || 300) * 1000, accountId: data.account_id || null, loggedIn: true })
-  saveCfg(cfg); _token = data.access_token; _tokenExp = cfg.tokenExp
+  Object.assign(cfg, {
+    accessToken: data.access_token,
+    refreshToken: data.refresh_token || null,
+    authGrantMode: 'refresh_token',
+    tokenExp: Date.now() + (data.expires_in || 300) * 1000,
+    accountId: data.account_id || null,
+    loggedIn: true,
+  })
+  saveCfg(cfg)
+  _token = data.access_token
+  _tokenExp = cfg.tokenExp
   return data
+}
+
+/**
+ * Si AniDL (`~/anidl/config/cr_token.yml` o `ANIDL_DIR`) tiene un `refresh_token`
+ * vigente en el servidor, lo ofrece como respaldo cuando el token local caducó.
+ */
+function readAniDLRefreshToken() {
+  const candidates = [
+    process.env.ANIDL_DIR,
+    process.env.ZERO_TWO_ANIDL_DIR,
+    join(os.homedir(), 'anidl'),
+    join(__dirname, '../anidl'),
+  ].filter(Boolean)
+
+  for (const dir of candidates) {
+    const ymlPath = join(dir, 'config', 'cr_token.yml')
+    try {
+      if (!existsSync(ymlPath)) continue
+      const content = readFileSync(ymlPath, 'utf-8')
+      const match = content.match(/^\s*refresh_token\s*:\s*['"]?([A-Za-z0-9._-]+)['"]?/m)
+      if (match?.[1]) return match[1].trim()
+    } catch {}
+  }
+  return null
+}
+
+async function tryRefreshGrant(refreshToken, preferWeb = false) {
+  await refreshCredentials()
+  const attempts = preferWeb
+    ? ['etp_rt_cookie', 'refresh_token']
+    : ['refresh_token', 'etp_rt_cookie']
+
+  let lastStatus = 0
+  let lastBody = ''
+  for (const mode of attempts) {
+    const res = mode === 'etp_rt_cookie'
+      ? await postAuthToken(
+          { device_id: DEVICE_ID, device_type: 'Firefox on Windows', grant_type: 'etp_rt_cookie' },
+          { authorization: WEB_BASIC_AUTH, userAgent: CR_WEB_UA, extraCookies: `etp_rt=${refreshToken}` },
+        )
+      : await postAuthToken(
+          {
+            grant_type: 'refresh_token',
+            refresh_token: refreshToken,
+            scope: 'offline_access',
+            client_id: CLIENT_ID,
+            client_secret: CLIENT_SECRET,
+            device_id: DEVICE_ID,
+            device_name: DEVICE_NAME,
+            device_type: DEVICE_TYPE,
+          },
+          { authorization: BASIC_AUTH },
+        )
+
+    if (res.ok) {
+      const data = await res.json()
+      return { ok: true, data, mode }
+    }
+    lastStatus = res.status
+    lastBody = await res.text().catch(() => '')
+  }
+  return { ok: false, status: lastStatus, body: lastBody }
 }
 
 async function refreshAccountToken() {
   const cfg = loadCfg()
-  if (!cfg.refreshToken) throw new Error('Sin refresh_token — usa .crlogin de nuevo')
-  await preLogin()
-  const body = new URLSearchParams({ grant_type: 'refresh_token', refresh_token: cfg.refreshToken, scope: 'offline_access', device_id: DEVICE_ID, device_type: DEVICE_TYPE })
-  const res  = await fetch(CR_AUTH, {
-    method: 'POST',
-    headers: { 'Authorization': BASIC_AUTH, 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': CR_UA, 'ETP-Anonymous-ID': ANON_ETP_ID, 'Cookie': _cookies },
-    body: body.toString(), signal: AbortSignal.timeout(15_000),
-  })
-  if (!res.ok) throw new Error(`Refresh HTTP ${res.status}`)
-  const data = await res.json()
-  cfg.accessToken  = data.access_token
-  cfg.refreshToken = data.refresh_token || cfg.refreshToken
-  cfg.tokenExp     = Date.now() + (data.expires_in || 300) * 1000
-  saveCfg(cfg); _token = data.access_token; _tokenExp = cfg.tokenExp
-  console.log('[CR-Notify] Token renovado.')
-  return _token
+  const preferWeb = cfg.authGrantMode === 'etp_rt_cookie'
+
+  const candidateTokens = [cfg.refreshToken, readAniDLRefreshToken()]
+    .filter((tok, idx, arr) => typeof tok === 'string' && tok.trim() && arr.indexOf(tok) === idx)
+
+  for (const candidate of candidateTokens) {
+    let attempt = await tryRefreshGrant(candidate, preferWeb)
+    if (!attempt.ok && (attempt.status === 401 || /invalid_client|client_inactive/i.test(attempt.body))) {
+      await refreshCredentials(true)
+      attempt = await tryRefreshGrant(candidate, preferWeb)
+    }
+    if (attempt.ok) {
+      const { data, mode } = attempt
+      cfg.accessToken = data.access_token
+      cfg.refreshToken = data.refresh_token || candidate
+      cfg.authGrantMode = mode
+      cfg.tokenExp = Date.now() + (data.expires_in || 300) * 1000
+      cfg.loggedIn = true
+      saveCfg(cfg)
+      _token = data.access_token
+      _tokenExp = cfg.tokenExp
+      console.log(`[CR-Notify] Token de cuenta renovado (${mode}).`)
+      return _token
+    }
+  }
+
+  // Si el refresh_token viejo ya expiró o fue revocado (400/401 invalid_grant) o
+  // no existe, limpiar el estado obsoleto y pasar en silencio a modo anónimo en
+  // vez de fallar en cada minuto del cron.
+  delete cfg.accessToken
+  delete cfg.refreshToken
+  delete cfg.tokenExp
+  delete cfg.authGrantMode
+  cfg.loggedIn = false
+  saveCfg(cfg)
+  _token = null
+  _tokenExp = 0
+  console.log('[CR-Notify] El refresh_token guardado expiró o ya no es válido; continuando automáticamente en modo anónimo (usa .crlogin si deseas vincular otra sesión).')
+  return getAnonToken()
 }
 
 async function getToken() {
@@ -338,13 +636,15 @@ async function getToken() {
   return getAnonToken()
 }
 
-async function crFetch(path, params = {}, base = CR_BASE, timeoutMs = 20_000) {
+async function crFetch(path, params = {}, base = CR_BETA, timeoutMs = 20_000) {
   const url = new URL(`${base}${path}`)
   Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v))
   for (let attempt = 0; attempt < 2; attempt++) {
     const token = await getToken()
+    const headers = { 'Authorization': `Bearer ${token}`, 'User-Agent': CR_UA, 'Accept': 'application/json' }
+    if (_cookies) headers['Cookie'] = _cookies
     const res = await fetch(url.toString(), {
-      headers: { 'Authorization': `Bearer ${token}`, 'User-Agent': CR_UA, 'Accept': 'application/json', 'Cookie': _cookies },
+      headers,
       signal: AbortSignal.timeout(timeoutMs),
     })
     if (res.ok) return res.json()
@@ -546,12 +846,12 @@ async function fetchNewEpisodes() {
   try {
     valid = await fetchBrowseEpisodes()
   } catch (err) {
-    console.warn(`[CR-Notify] API browse falló (${err.message}). Intentando RSS de emergencia...`)
+    console.log(`[CR-Notify] API browse no disponible (${err.message}). Usando respaldo RSS...`)
     try {
       valid = await fetchRssEpisodes()
       console.log(`[CR-Notify] RSS devolvió ${valid.length} ítem(s).`)
     } catch (rssErr) {
-      console.error(`[CR-Notify] RSS también falló: ${rssErr.message}`)
+      console.error(`[CR-Notify] API browse y RSS fallaron: ${rssErr.message}`)
       return []
     }
   }
@@ -579,18 +879,58 @@ async function getLatestEpisodes(limit = 10) {
   return episodes.slice(0, limit)
 }
 
+const ES_ERROR_CONEXION_CR = /connection closed|stream errored|timed out|econnreset|econnrefused|socket hang up|precondition required|connection lost|websocket.*closed|not connected/i
+const CR_SEND_RETRIES_MS = [0, 8_000, 20_000]
+
+function socketSirve(sock) {
+  if (!sock || typeof sock.sendMessage !== 'function') return false
+  const ws = sock.ws
+  if (ws) {
+    if (typeof ws.isOpen === 'boolean') return ws.isOpen
+    if (typeof ws.readyState === 'number') return ws.readyState === 1
+  }
+  return true
+}
+
+function getConn(preferred = null) {
+  for (const candidate of [global.conn, global.crConn, preferred, storedConn]) {
+    if (socketSirve(candidate)) return candidate
+  }
+  return null
+}
+
+async function enviarMensajeCR(preferredConn, jid, content, opts = {}) {
+  let lastError = null
+  for (let i = 0; i < CR_SEND_RETRIES_MS.length; i++) {
+    if (i > 0) await delay(CR_SEND_RETRIES_MS[i])
+    const live = getConn(preferredConn)
+    if (!live) {
+      lastError = new Error('Connection Closed')
+      continue
+    }
+    try {
+      return await live.sendMessage(jid, content, opts)
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err))
+      if (!ES_ERROR_CONEXION_CR.test(lastError.message)) throw lastError
+    }
+  }
+  throw lastError || new Error('Connection Closed')
+}
+
 async function sendItem(conn, jid, ep, quoted = null, preCaption = null) {
   const caption = preCaption || formatCaption(ep)
   const opts    = quoted ? { quoted } : {}
   if (ep.image) {
     try {
-      await conn.sendMessage(jid, { image: { url: ep.image }, caption }, opts)
+      await enviarMensajeCR(conn, jid, { image: { url: ep.image }, caption }, opts)
       return
-    } catch {
+    } catch (err) {
+      if (ES_ERROR_CONEXION_CR.test(err?.message || '')) throw err
       await delay(500)
     }
   }
-  await conn.sendMessage(jid, { text: caption }, opts)
+  await enviarMensajeCR(conn, jid, { text: caption }, opts)
 }
 
 let cronTimer = null
@@ -601,7 +941,6 @@ let cronRunning = false
 function stopCron() {
   if (cronTimer) { clearInterval(cronTimer); cronTimer = null }
 }
-function getConn() { return global.conn || storedConn || null }
 
 function startHealthCheck() {
   if (healthTimer) return
@@ -609,24 +948,28 @@ function startHealthCheck() {
     try {
       await crFetch('/content/v2/discover/browse', { count: '1', type: 'episode', locale: 'es-419' }, CR_BETA, BROWSE_TIMEOUT_MS)
     } catch (err) {
-      console.warn(`[CR-Notify] Health-check falló (${err.message}). Refrescando credenciales y cookies...`)
+      console.log(`[CR-Notify] Health-check detectó sesión caducada (${err.message}). Renovando credenciales...`)
       _credCache.exp = 0
       _cookiesExp = 0
       try {
-        await refreshCredentials()
+        await refreshCredentials(true)
         await preLogin(true)
       } catch (e) {
         console.error('[CR-Notify] Refresh en health-check falló:', e.message)
       }
     }
   }, HEALTH_INTERVAL_MS)
+  healthTimer.unref?.()
 }
 function stopHealthCheck() {
   if (healthTimer) { clearInterval(healthTimer); healthTimer = null }
 }
 
 function startCron(conn) {
-  if (conn) storedConn = conn
+  if (conn) {
+    storedConn = conn
+    global.crConn = conn
+  }
   stopCron()
 
   const cfg = loadCfg()
@@ -662,7 +1005,7 @@ function startCron(conn) {
               algunExito = true
               if (SEND_JID_DELAY_MS > 0) await delay(SEND_JID_DELAY_MS)
             } catch (err) {
-              console.error(`[CR-Notify] Error enviando a ${jid}:`, err.message)
+              console.error(`[CR-Notify] Error enviando a ${jid}: ${err.message}`)
             }
           }
           if (algunExito) markSeen(ep.id)
@@ -676,13 +1019,17 @@ function startCron(conn) {
       cronRunning = false
     }
   }, minutes * 60_000)
+  cronTimer.unref?.()
 
   const jids = cfg.targetJids || []
   console.log(`[CR-Notify] Cron activo → cada ${minutes} min | ${jids.length} grupo(s) configurado(s)`)
 }
 
 let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
-  if (conn) storedConn = conn
+  if (conn) {
+    storedConn = conn
+    global.crConn = conn
+  }
   if (!cronTimer) {
     const cfg0 = loadCfg()
     if (!cfg0.cronDisabled) startCron(conn)
@@ -694,18 +1041,23 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
     if (m.isGroup) {
       return conn.sendMessage(m.chat, { text: '⛔ Por seguridad, usa *.crlogin* solo por privado.' }, { quoted: m })
     }
-    const email = args[0]
-    const pass  = args.slice(1).join(' ')
-    if (!email || !pass) return conn.sendMessage(m.chat, { text: '💡 Uso: *.crlogin email contraseña*' }, { quoted: m })
+    const firstArg = args[0] || ''
+    const restArgs = args.slice(1).join(' ')
+    const etpRtCandidate = extractEtpRtToken(args.join(' '))
+    if (!etpRtCandidate && (!firstArg || !restArgs)) {
+      return conn.sendMessage(m.chat, {
+        text: '💡 Uso:\n• *.crlogin <etp_rt>* _(cookie `etp_rt` del navegador, recomendado)_\n• *.crlogin email contraseña*',
+      }, { quoted: m })
+    }
     await conn.sendMessage(m.chat, { text: '🔐 Conectando con Crunchyroll...' }, { quoted: m })
     try {
-      await loginWithAccount(email, pass)
+      await loginWithAccount(etpRtCandidate || firstArg, etpRtCandidate ? '' : restArgs)
       const cfg = loadCfg()
       cfg.cronDisabled = false
       saveCfg(cfg)
       startCron(conn)
       return conn.sendMessage(m.chat, {
-        text: `✅ *Login exitoso*\n👤 Cuenta real activa\n🎯 Grupos: ${cfg.targetJids.length}\n🔄 Monitor cada ${process.env.CR_MINUTES || cfg.minutes || 1} min\n🔁 Refresh automático habilitado`,
+        text: `✅ *Login exitoso*\n👤 Cuenta real activa (${cfg.authGrantMode === 'etp_rt_cookie' ? 'token etp_rt' : 'credenciales'})\n🎯 Grupos: ${cfg.targetJids.length}\n🔄 Monitor cada ${process.env.CR_MINUTES || cfg.minutes || 1} min\n🔁 Refresh automático habilitado`,
       }, { quoted: m })
     } catch (e) { return conn.sendMessage(m.chat, { text: `❌ *Auth fallida*\n${e.message}` }, { quoted: m }) }
   }
@@ -714,7 +1066,7 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
     if (!isOwner) return conn.sendMessage(m.chat, { text: '⛔ Solo el dueño.' }, { quoted: m })
     const cfg = loadCfg()
     delete cfg.accessToken; delete cfg.refreshToken; delete cfg.tokenExp
-    delete cfg.accountId; delete cfg.loggedIn
+    delete cfg.accountId; delete cfg.loggedIn; delete cfg.authGrantMode
     saveCfg(cfg)
     _token = null; _tokenExp = 0
     return conn.sendMessage(m.chat, {
@@ -756,7 +1108,7 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
     const gruposList = cfg.targetJids.length
       ? cfg.targetJids.map((j, i) => `  ${i + 1}. \`${j}\``).join('\n')
       : '  _Ninguno — usa .crset_'
-    const authRotated = BASIC_AUTH !== BASIC_AUTH_FALLBACK ? '✅ rotada' : '⚠️ fallback'
+    const authRotated = _credCache.source !== 'fallback' ? `✅ ${_credCache.source}` : '✅ v3.81.0 integrada'
     return conn.sendMessage(m.chat, {
       text: `📊 *CR-Notify Status*\n\n` +
             `🔑 Modo: *${cfg.loggedIn ? '👤 Cuenta real ✅' : '👻 Anónimo'}*\n` +
@@ -768,7 +1120,7 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
             `🔐 Basic Auth (login): *${authRotated}*\n` +
             `🔐 Credenciales anón.: *${_credCache.source}* (exp ${_credCache.exp ? new Date(_credCache.exp).toLocaleTimeString('es-MX', { timeZone: 'America/Mexico_City' }) : '—'})*\n` +
             `⚡ Delays: JID ${SEND_JID_DELAY_MS}ms / Ep ${SEND_DELAY_MS}ms\n` +
-            `⚠️ Último error: *${_credCache.lastError || 'Ninguno'}*\n\n` +
+            `⚠️ Último aviso fuente: *${_credCache.lastError || 'Ninguno'}*\n\n` +
             `🎯 *Grupos configurados (${cfg.targetJids.length}):*\n${gruposList}`,
     }, { quoted: m })
   }
@@ -846,7 +1198,7 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
               await sendItem(conn, jid, ep, null, caption)
               if (SEND_JID_DELAY_MS > 0) await delay(SEND_JID_DELAY_MS)
             } catch (err) {
-              console.error(`[CR-Notify] Error enviando a ${jid}:`, err.message)
+              console.error(`[CR-Notify] Error enviando a ${jid}: ${err.message}`)
             }
           }
           if (SEND_DELAY_MS > 0) await delay(SEND_DELAY_MS)
@@ -864,13 +1216,13 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
     await conn.sendMessage(m.chat, { text: '🩺 Diagnosticando credenciales...' }, { quoted: m })
     const lines = []
     try {
-      await refreshCredentials()
+      await refreshCredentials(true)
       lines.push(`📡 Fuente activa: *${_credCache.source}*`)
       lines.push(`🕒 Expira: *${_credCache.exp ? new Date(_credCache.exp).toLocaleString('es-MX') : '—'}*`)
-      if (_credCache.lastError) lines.push(`⚠️ Último error de fuente: _${_credCache.lastError}_`)
+      if (_credCache.lastError) lines.push(`⚠️ Último aviso de fuente: _${_credCache.lastError}_`)
       lines.push(`🔑 Basic Anon (primeros 20): \`${BASIC_ANON.slice(0, 20)}...\``)
-      lines.push(`🔐 Basic Auth (login): *${BASIC_AUTH === BASIC_AUTH_FALLBACK ? 'fallback ⚠️' : 'rotada ✅'}*`)
-      lines.push(`👤 User-Agent: \`${CR_UA.slice(0, 40)}...\``)
+      lines.push(`🔐 Basic Auth (login): *${_credCache.source === 'fallback' ? 'integrada v3.81.0 ✅' : 'rotada ✅'}*`)
+      lines.push(`👤 User-Agent: \`${CR_UA.slice(0, 44)}...\``)
       lines.push(`🆔 Device ID: \`${DEVICE_ID}\``)
       lines.push(`🆔 ETP-Anon ID: \`${ANON_ETP_ID.slice(0, 8)}...\``)
       lines.push(`🍪 Cookies: ${_cookies ? '✅' : '❌'} (TTL ${_cookiesExp ? new Date(_cookiesExp).toLocaleTimeString('es-MX') : '—'})`)
@@ -894,20 +1246,22 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
   }
 }
 
-handler.help    = ['crlogin <email> <pass>', 'crlogout', 'crset', 'crrem', 'crstatus', 'crlist', 'crnotify', 'crstop', 'crstart', 'crdiag']
+handler.help    = ['crlogin <etp_rt|email pass>', 'crlogout', 'crset', 'crrem', 'crstatus', 'crlist', 'crnotify', 'crstop', 'crstart', 'crdiag']
 handler.tags    = ['anime']
 handler.command = /^(crlogin|crlogout|crset|crrem|crstatus|crlist|crnotify|crstop|crstart|crdiag)$/i
 
-;(async () => {
-  const cfg = loadCfg()
-  if (cfg.loggedIn && cfg.accessToken) {
-    _token    = cfg.accessToken
-    _tokenExp = cfg.tokenExp || 0
-  }
-  if (!cfg.cronDisabled) startCron(null)
-  startHealthCheck()
-  console.log(`[CR-Notify] Auto-inicio | Grupos: ${cfg.targetJids.length} | Modo: ${cfg.loggedIn ? 'Cuenta' : 'Anónimo'} | Cron: ${cfg.cronDisabled ? 'OFF' : 'ON'}`)
-  console.log(`[CR-Notify] Delays → JID: ${SEND_JID_DELAY_MS}ms | Ep: ${SEND_DELAY_MS}ms | Browse: ${BROWSE_TIMEOUT_MS}ms`)
-})()
+if (!IS_TEST_CONTEXT) {
+  ;(async () => {
+    const cfg = loadCfg()
+    if (cfg.loggedIn && cfg.accessToken) {
+      _token    = cfg.accessToken
+      _tokenExp = cfg.tokenExp || 0
+    }
+    if (!cfg.cronDisabled) startCron(null)
+    startHealthCheck()
+    console.log(`[CR-Notify] Auto-inicio | Grupos: ${cfg.targetJids.length} | Modo: ${cfg.loggedIn ? 'Cuenta' : 'Anónimo'} | Cron: ${cfg.cronDisabled ? 'OFF' : 'ON'}`)
+    console.log(`[CR-Notify] Delays → JID: ${SEND_JID_DELAY_MS}ms | Ep: ${SEND_DELAY_MS}ms | Browse: ${BROWSE_TIMEOUT_MS}ms`)
+  })()
+}
 
 export default handler

@@ -103,6 +103,33 @@ export function nextReconnectDelay(attempt = 0, policy = {}, rng = Math.random) 
 }
 
 /**
+ * En `this-xys/bails`, tanto `getCodeFromWSError` (errores TLS/handshake de WS
+ * sin código `E*`) como `getErrorCodeFromStreamError` (`<stream:error><ack/>`,
+ * balanceadores de WhatsApp drenando nodos, `Cancelled`, etc.) usan `500`
+ * (`DisconnectReason.badSession`) como código comodín.
+ *
+ * Esos cierres son reinicios transitorios de transporte/servidor, NO una sesión
+ * corrupta (`CB:failure` → `"Connection Failure"`). Clasificarlos aparte evita
+ * gastar intentos de `badSession`, evita purgar sesiones Signal sanas y evita
+ * pausar el bot 5 min tras tres hipos seguidos de red.
+ */
+export function isTransientStreamOrWsError(error) {
+  if (!error || typeof error !== 'object') return false;
+  const message = String(error.message || '');
+  if (/^WebSocket Error\b/i.test(message)) return true;
+  if (/^Cancelled$/i.test(message)) return true;
+  if (/^Stream Errored\b/i.test(message)) {
+    const tag = String(error.data?.tag || '').toLowerCase();
+    // Si el nodo stream:error indica explícitamente sesión/dispositivo inválido, NO es transitorio.
+    if (/conflict|replaced|logged.?out|forbidden|unauthorized|bad.?mac|invalid/i.test(`${message} ${tag}`)) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
  * ¿Este motivo de cierre admite reintento automático?
  *
  * `stop` cubre los estados en los que reintentar es activamente dañino: con la
@@ -111,12 +138,13 @@ export function nextReconnectDelay(attempt = 0, policy = {}, rng = Math.random) 
  * explícitamente las credenciales.
  *
  * `badSession` (500) es especial: Baileys también lo emite ante errores
- * transitorios de stream/WebSocket sin código numérico, así que se reintenta
- * hasta `maxBadSessionRetries` veces seguidas antes de pasar a `stop`.
+ * transitorios de stream/WebSocket sin código numérico (`isTransientStreamOrWsError`),
+ * que siempre admiten reconexión limpia; los `500` reales de sesión (`CB:failure`)
+ * se reintentan hasta `maxBadSessionRetries` veces seguidas antes de pasar a `stop`.
  *
  * @param {number|string|null|undefined} reason statusCode del cierre
  * @param {Partial<typeof DISCONNECT_CODES>} [codes]
- * @param {{ badSessionAttempts?: number, maxBadSessionRetries?: number }} [options]
+ * @param {{ badSessionAttempts?: number, maxBadSessionRetries?: number, error?: unknown }} [options]
  * @returns {typeof RECONNECT | typeof STOP}
  */
 export function classifyDisconnect(reason, codes = DISCONNECT_CODES, options = {}) {
@@ -134,6 +162,7 @@ export function classifyDisconnect(reason, codes = DISCONNECT_CODES, options = {
   const isBadSession = value === d.badSession
     || (typeof value === 'string' && /bad.?session/i.test(value));
   if (isBadSession) {
+    if (isTransientStreamOrWsError(options?.error)) return RECONNECT;
     return badSessionAttempts >= maxBadSessionRetries ? STOP : RECONNECT;
   }
 

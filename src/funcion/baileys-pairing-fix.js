@@ -80,12 +80,12 @@ function applyFileReplacements(filePath, rules) {
   let updated = source;
   let allSatisfied = true;
 
-  for (const { marker, target, replacement } of rules) {
+  for (const { marker, target, replacement, optional = false } of rules) {
     if (updated.includes(marker)) continue;
     if (updated.includes(target)) {
       updated = updated.replace(target, replacement);
     }
-    if (!updated.includes(marker)) {
+    if (!updated.includes(marker) && !optional) {
       allSatisfied = false;
     }
   }
@@ -114,6 +114,7 @@ export function patchBaileysSourceFiles(baileysDir = fromRoot('node_modules', 'b
   if (isDefaultDir && cachedPatchReport) return cachedPatchReport;
 
   const socketPath = join(baileysDir, 'lib', 'Socket', 'socket.js');
+  const websocketPath = join(baileysDir, 'lib', 'Socket', 'Client', 'websocket.js');
   const messagesRecvPath = join(baileysDir, 'lib', 'Socket', 'messages-recv.js');
   const validateConnPath = join(baileysDir, 'lib', 'Utils', 'validate-connection.js');
 
@@ -176,6 +177,66 @@ export function patchBaileysSourceFiles(baileysDir = fromRoot('node_modules', 'b
         '      const qr = buildPairingQRData(ref, noiseKeyB64, identityKeyB64, creds.advSecretKey, browser);',
       ].join('\n'),
     },
+    {
+      // Evita sockets zombie cuando keepAlive detecta que el WS ya no está abierto.
+      optional: true,
+      marker: 'logger.warn("keep alive called when WS not open");\n      void end(new Boom("Connection Closed", { statusCode: DisconnectReason.connectionClosed }));',
+      target: 'logger.warn("keep alive called when WS not open");',
+      replacement: 'logger.warn("keep alive called when WS not open");\n      void end(new Boom("Connection Closed", { statusCode: DisconnectReason.connectionClosed }));',
+    },
+  ]);
+
+  // Evita que `end()` quede colgado 30s-infinito esperando `once("close")` sobre
+  // un TCP congelado (pausa de contenedor / caída silenciosa de NAT).
+  const websocketResult = applyFileReplacements(websocketPath, [
+    {
+      marker: 'sockRef.terminate?.()',
+      target: [
+        '  async close() {',
+        '    if (!this.socket) {',
+        '      return;',
+        '    }',
+        '    const closePromise = new Promise((resolve) => {',
+        '      this.socket?.once("close", resolve);',
+        '    });',
+        '    this.socket.close();',
+        '    await closePromise;',
+        '    this.socket = null;',
+        '  }',
+      ].join('\n'),
+      replacement: [
+        '  async close() {',
+        '    if (!this.socket) {',
+        '      return;',
+        '    }',
+        '    const sockRef = this.socket;',
+        '    if (sockRef.readyState === WebSocket.CLOSED) {',
+        '      this.socket = null;',
+        '      return;',
+        '    }',
+        '    await new Promise((resolve) => {',
+        '      let timer = setTimeout(() => {',
+        '        timer = null;',
+        '        try { sockRef.terminate?.(); } catch {}',
+        '        resolve();',
+        '      }, 1500);',
+        '      timer.unref?.();',
+        '      sockRef.once("close", () => {',
+        '        if (timer) clearTimeout(timer);',
+        '        resolve();',
+        '      });',
+        '      try {',
+        '        sockRef.close();',
+        '      } catch {',
+        '        try { sockRef.terminate?.(); } catch {}',
+        '        if (timer) clearTimeout(timer);',
+        '        resolve();',
+        '      }',
+        '    });',
+        '    this.socket = null;',
+        '  }',
+      ].join('\n'),
+    },
   ]);
 
   const messagesRecvResult = applyFileReplacements(messagesRecvPath, [
@@ -208,10 +269,14 @@ export function patchBaileysSourceFiles(baileysDir = fromRoot('node_modules', 'b
 
   const report = {
     socket: socketResult,
+    websocket: websocketResult,
     messagesRecv: messagesRecvResult,
     validateConnection: validateConnResult,
     allSatisfied: Boolean(
-      socketResult.satisfied && messagesRecvResult.satisfied && validateConnResult.satisfied,
+      socketResult.satisfied
+      && (!websocketResult.exists || websocketResult.satisfied)
+      && messagesRecvResult.satisfied
+      && validateConnResult.satisfied,
     ),
   };
 
@@ -224,6 +289,35 @@ function defaultNormalizePairingCode(value) {
   return /^[A-Z0-9]{8}$/.test(normalized) ? normalized : '';
 }
 
+function reinforceWebSocketClose(ws, timeoutMs = 1_500) {
+  if (!ws || typeof ws.close !== 'function' || ws.__rikkaSafeClose) return;
+  Object.defineProperty(ws, '__rikkaSafeClose', { value: true, enumerable: false });
+  const rawClose = ws.close.bind(ws);
+  ws.close = async () => {
+    const rawSocket = ws.socket;
+    if (!rawSocket || rawSocket.readyState === 3) {
+      ws.socket = null;
+      return;
+    }
+    let timeoutId = null;
+    try {
+      await Promise.race([
+        Promise.resolve().then(() => rawClose()),
+        new Promise((resolve) => {
+          timeoutId = setTimeout(() => {
+            try { rawSocket.terminate?.(); } catch {}
+            ws.socket = null;
+            resolve();
+          }, timeoutMs);
+          timeoutId.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+    }
+  };
+}
+
 /**
  * Refuerza una instancia viva de `WASocket` para que:
  *  - `requestPairingCode` espere siempre a que llegue `pair-device` antes de
@@ -232,6 +326,7 @@ function defaultNormalizePairingCode(value) {
  *  - Si `messages-recv.js` no pudo parchearse en disco (FS de solo lectura),
  *    filtre igualmente las notificaciones `link_code_companion_reg` sin
  *    `stage="primary_hello"` antes de que rompan con `Invalid buffer`.
+ *  - `ws.close()` nunca bloquee indefinidamente `sock.end()` si el TCP murió.
  *  - Rote `advSecretKey` ante `companion_reg_refresh` en sesiones aún sin vincular.
  */
 export function enhanceSocketForPairing(
@@ -240,6 +335,8 @@ export function enhanceSocketForPairing(
 ) {
   if (!sock || sock.__rikkaPairingEnhanced) return sock;
   Object.defineProperty(sock, '__rikkaPairingEnhanced', { value: true, enumerable: false });
+
+  reinforceWebSocketClose(sock.ws);
 
   const {
     S_WHATSAPP_NET = 's.whatsapp.net',

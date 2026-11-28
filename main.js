@@ -18,11 +18,11 @@ import { Low } from 'lowdb';
 import { JSONFile } from 'lowdb/node';
 import store from './src/libraries/store.js';
 import { dbFile, TMP_DIR } from './src/funcion/paths.js';
-import { RECONNECT, STOP, classifyDisconnect, nextReconnectDelay, shouldAlertOwner, DEFAULT_POLICY as RECONNECT_POLICY } from './src/funcion/reconnect-policy.js';
+import { RECONNECT, STOP, classifyDisconnect, isTransientStreamOrWsError, nextReconnectDelay, shouldAlertOwner, DEFAULT_POLICY as RECONNECT_POLICY } from './src/funcion/reconnect-policy.js';
 import { patchBaileysSourceFiles } from './src/funcion/baileys-pairing-fix.js';
 import {
-  DOWNTIME_PURGE_AGE_MS,
   STALE_ROUTING_AGE_MS,
+  buildGroupSenderKeyId,
   createDecryptFailureMonitor,
   getCredsAgeMs,
   hasRegisteredCredentials,
@@ -106,6 +106,7 @@ let reconnectTimer = null;
 let reconnectAttempt = 0;
 let consecutiveBadSessions = 0;
 let pendingEphemeralPurge = false;
+let pendingSessionRepair = false;
 let purgeDiferidaTimer = null;
 let purgeDiferidaIntentos = 0;
 let lastOpenedAt = 0;
@@ -245,9 +246,19 @@ async function flushOwnerErrorAlerts() {
     ownerErrorAlertFlushRunning = false;
   }
 }
+function isTransientOwnerAlertNoise(details) {
+  if (!details) return true;
+  // Las colas de avisos ya reintentan solas los cortes de socket; no inundar el DM del owner.
+  if (/\(conexión;\s*se reintentará\)/i.test(details)) return true;
+  if (/^\[(tioanime-notify|dbs-notify|jk-notify|CR-Notify|RSS)[^\]]*\].*\b(Connection Closed|Stream Errored|Timed Out|socket hang up|ECONNRESET)\b/i.test(details)) {
+    return true;
+  }
+  return false;
+}
+
 global.notifyOwnerError = (...args) => {
   const details = format(...args).trim();
-  if (!details || sendingOwnerErrorAlert) return;
+  if (!details || sendingOwnerErrorAlert || isTransientOwnerAlertNoise(details)) return;
   const now = Date.now();
   const fingerprint = (details.split(/\r?\n/, 1)[0] || details).slice(0, 2000);
   const previous = recentOwnerErrorAlerts.get(fingerprint);
@@ -289,27 +300,24 @@ process.on('uncaughtException', (err) => {
   console.error('Uncaught Exception:', err);
 });
 
-// ── Integridad, respaldo atómico y auto-limpieza de sesión tras apagados ─────
-// Si el VPS estuvo apagado horas (típico en ciclos de 8 h), `creds.json` sigue
-// siendo válido, pero los archivos efímeros de Signal (`session-*`, `sender-key-*`,
-// `device-list-*`, `tctoken-*`) y `routingInfo` suelen quedar desfasados y hacen
-// que el bot deje de descifrar mensajes aunque se reinicie. Aquí se limpia solo
-// esa caché efímera conservando `creds.json`, `pre-key-*`, `app-state-sync-*` y `lid-mapping-*`.
-async function loadAuthState(authDir, { isStartup = false, purgeEphemeral = false, clearRouting = false } = {}) {
+// ── Integridad, respaldo atómico y conservación de sesiones Signal ────────────
+// Las sesiones Double Ratchet (`session-*`) y llaves de grupo (`sender-key-*`)
+// NO caducan tras horas apagado: borrarlas al arrancar obligaba a renegociar
+// cada grupo y provocaba cientos de "No session found to decrypt message".
+// Al iniciar se verifica/restaura `creds.json`, se aíslan JSON truncados con
+// `repairAuthState` y solo se limpia `routingInfo` si lleva tiempo obsoleto.
+async function loadAuthState(
+  authDir,
+  { isStartup = false, repair = false, purgeEphemeral = false, clearRouting = false } = {},
+) {
   const alreadyPaired = hasRegisteredCredentials(authDir);
   const credsAgeMs = alreadyPaired ? getCredsAgeMs(authDir) : 0;
-  const longDowntime = isStartup && alreadyPaired && credsAgeMs >= DOWNTIME_PURGE_AGE_MS;
-  const shouldPurge = purgeEphemeral || longDowntime;
   const shouldClearRouting = clearRouting || (isStartup && credsAgeMs >= STALE_ROUTING_AGE_MS);
-
-  if (longDowntime) {
-    const hours = (credsAgeMs / 3_600_000).toFixed(1);
-    console.log(chalk.yellow(`[Auth] Sesión inactiva ~${hours} h (apagado prolongado del VPS); regenerando sesiones Signal efímeras sin desvincular.`));
-  }
+  const shouldScanIntegrity = isStartup || repair || purgeEphemeral;
 
   await prepareAuthFolder(authDir, {
-    repairAuthState,
-    purgeEphemeral: shouldPurge,
+    repairAuthState: shouldScanIntegrity ? repairAuthState : undefined,
+    purgeEphemeral: Boolean(purgeEphemeral),
     cleanUnpaired: isStartup,
     log: (msg) => console.log(chalk.yellow(msg)),
     warn: (...args) => console.warn(...args),
@@ -631,29 +639,52 @@ async function handleDecryptFailed(info) {
   if (this && this !== global.conn) return;
   if (isIgnorableDecryptFailure(info)) return;
 
-  const peerJid = info?.participant || info?.remoteJid || '';
+  const remoteJid = info?.remoteJid || '';
+  const peerJid = info?.participant || remoteJid;
   const isPreKeyError = isPreKeyDecryptError(info);
   const errorMessage = info?.errorMessage || 'sin detalle';
-  const verdict = decryptFailureMonitor.record({ peerJid, isPreKeyError });
+  const verdict = decryptFailureMonitor.record({
+    peerJid,
+    remoteJid,
+    errorMessage,
+    isPreKeyError,
+  });
 
-  if (shouldLogError(`decrypt_${peerJid || 'unknown'}`)) {
+  if (verdict.shouldLog && shouldLogError(`decrypt_${remoteJid}_${peerJid || 'unknown'}`)) {
     // Pasar `errorMessage` como segundo argumento evita que el filtro de ruido
     // de `console.log` (que revisa solo `args[0]`) borre este aviso.
+    const counterLabel = verdict.routineMissingSession
+      ? `reintentos=${verdict.missingSessionCount}`
+      : `fallos=${verdict.globalCount}`;
     console.log(
-      chalk.yellow(`[ ⚠️ ] Fallo al descifrar mensaje (${peerJid || 'desconocido'}) [fallos=${verdict.globalCount}]:`),
+      chalk.yellow(`[ ⚠️ ] Fallo al descifrar mensaje (${peerJid || 'desconocido'}) [${counterLabel}]:`),
       errorMessage,
     );
   }
 
-  if (verdict.shouldUploadPreKeys && typeof global.conn?.uploadPreKeys === 'function') {
-    console.log(chalk.yellow('[Auth] Error de PreKey detectado; subiendo nuevas pre-keys a WhatsApp...'));
-    global.conn.uploadPreKeys().catch((err) => {
-      console.warn('[Auth] No se pudieron subir nuevas pre-keys:', err?.message || err);
+  if (verdict.shouldUploadPreKeys) {
+    console.log(chalk.yellow('[Auth] PreKey faltante detectada; verificando y subiendo lote de pre-keys a WhatsApp...'));
+    const uploadTask = typeof global.conn?.uploadPreKeysToServerIfRequired === 'function'
+      ? global.conn.uploadPreKeysToServerIfRequired()
+      : global.conn?.uploadPreKeys?.(30);
+    Promise.resolve(uploadTask).catch((err) => {
+      console.log(chalk.yellow(`[Auth] No se pudieron subir pre-keys en este intento: ${err?.message || err}`));
     });
   }
 
+  if (verdict.shouldResetGroupSenderKey && remoteJid && peerJid) {
+    try {
+      const addrStr = global.conn?.signalRepository?.jidToSignalProtocolAddress?.(peerJid);
+      const senderKeyId = buildGroupSenderKeyId(remoteJid, addrStr);
+      if (senderKeyId && typeof global.conn?.authState?.keys?.set === 'function') {
+        console.log(chalk.yellow(`[Auth] Reparando sender-key de grupo corrupta (${remoteJid} / ${peerJid})...`));
+        global.conn.authState.keys.set({ 'sender-key': { [senderKeyId]: null } }).catch(() => {});
+      }
+    } catch {}
+  }
+
   if (verdict.shouldResetPeer && isResettablePeerJid(peerJid) && typeof global.conn?.signalRepository?.deleteSession === 'function') {
-    console.log(chalk.yellow(`[Auth] Reiniciando sesión Signal desincronizada con ${peerJid}...`));
+    console.log(chalk.yellow(`[Auth] Reiniciando sesión Signal 1-a-1 corrupta con ${peerJid}...`));
     global.conn.signalRepository.deleteSession([peerJid]).catch(() => {});
   }
 
@@ -693,6 +724,7 @@ async function connectionUpdate(update) {
     const recoveredAfter = reconnectAttempt;
     reconnectAttempt = 0;
     consecutiveBadSessions = 0;
+    pendingSessionRepair = false;
     terminalSession = false;
     pendingNewLogin = false;
     pairingPhoneNumber = null;
@@ -700,15 +732,13 @@ async function connectionUpdate(update) {
     lastOpenedAt = Date.now();
     decryptFailureMonitor.reset();
     ensureBotJid(global.conn);
-    // Refrescar las referencias de socket que guardan los plugins
-    // (tioanime-notify, dbs-notify, jk-notify): tras una reconexión
-    // global.conn es un socket nuevo y el viejo queda cerrado; sin esto los
-    // sondeos seguían enviando por el socket viejo con "Connection Closed"
-    // aunque el bot ya estaba reconectado (27 nov 2026).
+    // Refrescar las referencias de socket que guardan los plugins tras cada reconexión.
     if (global.conn) {
       global.tioConn = global.conn;
       global.dbsConn = global.conn;
       global.jkConn = global.conn;
+      global.crConn = global.conn;
+      global.animeV1NotifyConn = global.conn;
     }
     for (const key of Object.keys(errorCounters)) delete errorCounters[key];
     clearPendingReconnect();
@@ -718,10 +748,6 @@ async function connectionUpdate(update) {
     // ── FIX DOBLE MENSAJE: registrar timestamp exacto de conexión ──
     global.timestamp.connect = new Date();
     console.log(chalk.yellow(`[　ℹ️　　] Conectado correctamente (${global.conn?.user?.jid || 'sesión activa'}).`));
-    // Aquí había un `isFirstConnection = true;` sin declarar: en un módulo ES
-    // (siempre estricto) lanzaba ReferenceError y cortaba la rama 'open' antes
-    // del flush, de modo que los avisos acumulados durante la caída no se
-    // entregaban hasta el siguiente error.
     void flushOwnerErrorAlerts();
   }
   const reason = lastDisconnect?.error?.output?.statusCode
@@ -746,69 +772,61 @@ async function connectionUpdate(update) {
     }
     const detail = describeDisconnectError(lastDisconnect);
     if (reason === DisconnectReason.badSession) {
-      // En Baileys, 500 (`badSession`) también es el código por defecto ante
-      // stream:error sin código o fallos temporales de servidor/WebSocket.
-      // Se reintenta reparando archivos corruptos (y purgando caché efímera en
-      // el segundo intento, sin tocar creds.json) antes de declarar la sesión muerta.
-      const decision = classifyDisconnect(reason, DisconnectReason, { badSessionAttempts: consecutiveBadSessions });
-      consecutiveBadSessions += 1;
-      if (decision === RECONNECT) {
-        if (consecutiveBadSessions >= 2) pendingEphemeralPurge = true;
-        const msg = `[ ⚠️ ] Desconexión 500/badSession (intento ${consecutiveBadSessions}/${RECONNECT_POLICY.maxBadSessionRetries}): ${detail}. Reparando y reconectando...`;
-        console.log(chalk.yellow(msg));
-        global.conn.logger.warn(msg);
-        scheduleSocketReconnect('badSession');
-      } else {
-        if (shouldLogError('badSession')) {
-          const msg = `[ ⚠️ ] Sesión incorrecta tras ${consecutiveBadSessions} intentos (${detail}). Elimina la carpeta ${global.authFile} y escanea nuevamente.`;
-          console.log(chalk.redBright(msg));
-          global.conn.logger.error(msg);
+      // En `this-xys/bails`, `stream:error` sin código y `WebSocket Error` usan
+      // 500 como comodín aunque las credenciales estén perfectas. Tratarlos como
+      // corte transitorio evita purgas destructivas y pausas de 5 minutos.
+      if (isTransientStreamOrWsError(lastDisconnect?.error)) {
+        if (shouldLogError('transientStream')) {
+          console.log(chalk.yellow(`[ ⚠️ ] Corte transitorio de stream/WebSocket (${detail}), reconectando...`));
         }
-        markTerminalSession(`sesión inválida tras ${consecutiveBadSessions} intentos (badSession: ${detail})`);
+        scheduleSocketReconnect('streamReset');
+      } else {
+        const decision = classifyDisconnect(reason, DisconnectReason, { badSessionAttempts: consecutiveBadSessions });
+        consecutiveBadSessions += 1;
+        if (decision === RECONNECT) {
+          pendingSessionRepair = true;
+          const msg = `[ ⚠️ ] Desconexión 500/badSession (intento ${consecutiveBadSessions}/${RECONNECT_POLICY.maxBadSessionRetries}): ${detail}. Reparando integridad y reconectando...`;
+          console.log(chalk.yellow(msg));
+          scheduleSocketReconnect('badSession');
+        } else {
+          if (shouldLogError('badSession')) {
+            const msg = `[ ⚠️ ] Sesión incorrecta tras ${consecutiveBadSessions} intentos (${detail}). Elimina la carpeta ${global.authFile} y escanea nuevamente.`;
+            console.log(chalk.redBright(msg));
+          }
+          markTerminalSession(`sesión inválida tras ${consecutiveBadSessions} intentos (badSession: ${detail})`);
+        }
       }
     } else if (reason === DisconnectReason.connectionClosed) {
       if (shouldLogError('connectionClosed')) {
-        const msg = `[ ⚠️ ] Conexión cerrada (${detail}), reconectando...`;
-        console.log(chalk.yellow(msg));
-        global.conn.logger.warn(msg);
+        console.log(chalk.yellow(`[ ⚠️ ] Conexión cerrada (${detail}), reconectando...`));
       }
       scheduleSocketReconnect('connectionClosed', { immediate: pendingNewLogin });
     } else if (reason === DisconnectReason.connectionLost) {
       if (shouldLogError('connectionLost')) {
-        const msg = `[ ⚠️ ] Conexión perdida con el servidor (${detail}), reconectando...`;
-        console.log(chalk.yellow(msg));
-        global.conn.logger.warn(msg);
+        console.log(chalk.yellow(`[ ⚠️ ] Conexión perdida con el servidor (${detail}), reconectando...`));
       }
       scheduleSocketReconnect('connectionLost');
     } else if (reason === DisconnectReason.loggedOut) {
       if (shouldLogError('loggedOut')) {
-        const msg = `[ ⚠️ ] Conexión cerrada desde WhatsApp (${detail}). Elimina la carpeta ${global.authFile} y escanea nuevamente.`;
-        console.log(chalk.redBright(msg));
-        global.conn.logger.error(msg);
+        console.log(chalk.redBright(`[ ⚠️ ] Conexión cerrada desde WhatsApp (${detail}). Elimina la carpeta ${global.authFile} y escanea nuevamente.`));
       }
       markTerminalSession('sesión cerrada desde el teléfono (loggedOut)');
     } else if (reason === DisconnectReason.restartRequired) {
       if (shouldLogError('restartRequired')) {
-        const msg = `[ ⚠️ ] Reinicio necesario (${detail}), reconectando...`;
-        console.log(chalk.gray(msg));
-        global.conn.logger.info(msg);
+        console.log(chalk.gray(`[ ⚠️ ] Reinicio necesario (${detail}), reconectando...`));
       }
       // Tras aceptar el código de 8 dígitos / QR, WhatsApp envía 515 para que
       // el cliente reconecte enseguida con las credenciales recién firmadas.
       scheduleSocketReconnect('restartRequired', { immediate: true });
     } else if (reason === DisconnectReason.timedOut) {
       if (shouldLogError('timedOut')) {
-        const msg = `[ ⚠️ ] Tiempo de conexión agotado (${detail}), reconectando...`;
-        console.log(chalk.yellow(msg));
-        global.conn.logger.warn(msg);
+        console.log(chalk.yellow(`[ ⚠️ ] Tiempo de conexión agotado (${detail}), reconectando...`));
       }
       scheduleSocketReconnect('timedOut');
     } else {
       const unknownError = `unknown_${reason || ''}_${connection || ''}`;
       if (shouldLogError(unknownError)) {
-        const msg = `[ ⚠️ ] Razón de desconexión desconocida (${reason || 'none'}: ${detail})`;
-        console.log(chalk.yellow(msg));
-        global.conn.logger.warn(msg);
+        console.log(chalk.yellow(`[ ⚠️ ] Razón de desconexión desconocida (${reason || 'none'}: ${detail})`));
       }
       // Motivo que no conocemos: se consulta la misma tabla que usan los
       // anteriores, porque WhatsApp inventa códigos nuevos de vez en cuando y
@@ -831,6 +849,10 @@ function clearConnectWatchdog() {
 /** Descarta todo lo programado: reconexión, vigilante y latido terminal. */
 function clearPendingReconnect() {
   clearConnectWatchdog();
+  if (purgeDiferidaTimer) {
+    clearTimeout(purgeDiferidaTimer);
+    purgeDiferidaTimer = null;
+  }
   if (terminalRetryTimer) {
     clearTimeout(terminalRetryTimer);
     terminalRetryTimer = null;
@@ -976,14 +998,17 @@ async function refreshAuthState() {
     await saveCreds?.flush?.();
   } catch {}
   const purgeEphemeral = pendingEphemeralPurge;
+  const repair = pendingSessionRepair;
   pendingEphemeralPurge = false;
+  pendingSessionRepair = false;
   if (purgeEphemeral) {
     msgRetryCounterCache.flushAll();
     userDevicesCache.flushAll();
   }
   const freshAuth = await loadAuthState(global.authFilePath, {
+    repair,
     purgeEphemeral,
-    clearRouting: true,
+    clearRouting: repair || reconnectAttempt >= 2,
   });
   state = freshAuth.state;
   saveCreds = freshAuth.saveCreds;
@@ -1023,11 +1048,12 @@ global.reloadHandler = async function (restatConn) {
         Promise.resolve().then(() => oldConn?.end?.(new Error('socket-replaced'))),
         new Promise((resolve) => setTimeout(resolve, 2_000)),
       ]).catch(() => {});
-      try { oldConn?.ws?.close?.(); } catch {}
+      try { oldConn?.ws?.socket?.terminate?.(); } catch {}
+      try { void oldConn?.ws?.close?.()?.catch?.(() => {}); } catch {}
 
       stopped = 'connecting';
-      // Recargar y reparar la sesión antes de crear el nuevo socket para no
-      // reutilizar creds/keys obsoletos ni archivos JSON truncados.
+      // Recargar la sesión antes de crear el nuevo socket para no reutilizar
+      // creds/keys obsoletos ni archivos JSON truncados.
       await refreshAuthState();
       // `makeWASocket` en simple.js ya ejecuta `store.bind(sock)` internamente.
       global.conn = makeWASocket(connectionOptions);
@@ -1100,21 +1126,70 @@ if (pairingPhoneNumber && !isAuthenticatedCreds(state.creds)) {
   requestPairingCodeOnce();
 }
 
-// Vigila sockets zombie (WS cerrado en silencio sin emitir `close`) y buffers
-// de eventos atascados tras una reconexión con mucha cola offline.
+// Vigila sockets zombie (WS cerrado en silencio o congelado tras pausar/reanudar
+// el contenedor), buffers retenidos y saldo de pre-keys en WhatsApp.
+let lastHealthTickAt = Date.now();
+let lastPreKeyCheckAt = Date.now();
+let healthProbeInFlight = false;
 const healthTimer = setInterval(() => {
+  const now = Date.now();
+  const tickGapMs = now - lastHealthTickAt;
+  lastHealthTickAt = now;
+
   if (shutdownStarted || terminalSession || socketReloadInProgress || stopped !== 'open') return;
-  if (global.conn?.ws && !global.conn.ws.isOpen) {
-    console.log(chalk.yellow('[Socket] WebSocket cerrado en silencio; reconectando automáticamente...'));
+  const activeConn = global.conn;
+  if (activeConn?.ws && !activeConn.ws.isOpen) {
+    console.log(chalk.yellow('[Socket] WebSocket cerrado en silencio; reconectando de inmediato...'));
+    try { activeConn.ws.socket?.terminate?.(); } catch {}
     stopped = 'close';
-    scheduleSocketReconnect('zombie-ws');
+    scheduleSocketReconnect('zombie-ws', { immediate: true });
     return;
   }
-  if (global.conn?.ev?.isBuffering?.() && lastOpenedAt > 0 && Date.now() - lastOpenedAt > 35_000) {
-    console.log(chalk.yellow('[Socket] Event buffer retenido >35s tras abrir; forzando flush para liberar mensajes.'));
-    try { global.conn.ev.flush(); } catch {}
+
+  // Salto de reloj (>45s en un timer de 15s): el contenedor/VPS estuvo pausado
+  // o congelado y acaba de reanudarse. Verificar con un ping corto si el TCP sigue vivo.
+  if (tickGapMs > 45_000 && !healthProbeInFlight && typeof activeConn?.query === 'function') {
+    healthProbeInFlight = true;
+    Promise.race([
+      activeConn.query(
+        {
+          tag: 'iq',
+          attrs: { to: 's.whatsapp.net', type: 'get', xmlns: 'w:p' },
+          content: [{ tag: 'ping', attrs: {} }],
+        },
+        5_000,
+      ),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('ping-timeout')), 5_500)),
+    ])
+      .then((res) => {
+        if (!res && activeConn === global.conn && stopped === 'open') {
+          throw new Error('ping-empty');
+        }
+      })
+      .catch(() => {
+        if (activeConn !== global.conn || shutdownStarted || terminalSession || socketReloadInProgress || stopped !== 'open') {
+          return;
+        }
+        console.log(chalk.yellow('[Socket] Conexión muerta tras reanudar el servidor; reconectando de inmediato...'));
+        try { activeConn.ws?.socket?.terminate?.(); } catch {}
+        stopped = 'close';
+        scheduleSocketReconnect('resume-ws', { immediate: true });
+      })
+      .finally(() => {
+        healthProbeInFlight = false;
+      });
   }
-}, 60_000);
+
+  if (activeConn?.ev?.isBuffering?.() && lastOpenedAt > 0 && now - lastOpenedAt > 35_000) {
+    console.log(chalk.yellow('[Socket] Event buffer retenido >35s tras abrir; forzando flush para liberar mensajes.'));
+    try { activeConn.ev.flush(); } catch {}
+  }
+
+  if (now - lastPreKeyCheckAt >= 30 * 60_000 && typeof activeConn?.uploadPreKeysToServerIfRequired === 'function') {
+    lastPreKeyCheckAt = now;
+    activeConn.uploadPreKeysToServerIfRequired().catch(() => {});
+  }
+}, 15_000);
 healthTimer.unref?.();
 
 const tmpTimer = setInterval(() => {
