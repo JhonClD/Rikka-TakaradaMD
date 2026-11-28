@@ -106,6 +106,8 @@ let reconnectTimer = null;
 let reconnectAttempt = 0;
 let consecutiveBadSessions = 0;
 let pendingEphemeralPurge = false;
+let purgeDiferidaTimer = null;
+let purgeDiferidaIntentos = 0;
 let lastOpenedAt = 0;
 const decryptFailureMonitor = createDecryptFailureMonitor();
 // Vigilante del handshake: Baileys avisa con `close` casi siempre, pero hay
@@ -579,6 +581,52 @@ function ensureBotJid(activeConn) {
  *  - Si un remitente falla repetidamente (Bad MAC / No session), borra solo su sesión Signal.
  *  - Si hay una tormenta de fallos tras horas apagado, purga la caché efímera y reconecta.
  */
+/**
+ * ¿Algún plugin de avisos está en medio de un envío? Las colas de
+ * tioanime/dbs/jk tardan minutos por episodio (descarga + compresión) y sus
+ * envíos usan el socket que esté vivo en ese momento.
+ */
+function colaAvisosOcupada() {
+  return Boolean(global.tioQueueRunning || global.dbsQueueRunning || global.jkQueueRunning);
+}
+
+/**
+ * Programa la purga+reconexión por tormenta de descifrado, difiriéndola
+ * mientras una cola de avisos esté enviando: la reconexión tira el socket
+ * abajo y un envío que caiga en esa ventana falla con "Connection Closed"
+ * (Zombie ep. 8, 28 nov 2026). Rem no hace esto: nunca tira su socket por
+ * fallos de descifrado. La reparación por remitente (resetPeer) ya se hizo
+ * antes de llegar aquí, así que diferir solo retrasa la purga global, no la
+ * reparación de la sesión desincronizada. Máx. ~7 min; si otra reconexión
+ * ya purgó antes, no se reconecta de más.
+ */
+function programarPurgeDiferida() {
+  if (purgeDiferidaTimer || terminalSession || shutdownStarted) return;
+  purgeDiferidaIntentos = 0;
+  const intentar = () => {
+    purgeDiferidaTimer = null;
+    if (terminalSession || shutdownStarted) return;
+    // Otra reconexión ya purgó la caché: no hace falta reconectar de nuevo.
+    if (!pendingEphemeralPurge) return;
+    purgeDiferidaIntentos += 1;
+    if (!colaAvisosOcupada() || purgeDiferidaIntentos >= 5) {
+      console.log(chalk.yellow('[Auth] Tormenta de fallos de descifrado; purgando caché efímera de RikkaSession (conservando creds.json) y reconectando...'));
+      scheduleSocketReconnect('decrypt-storm');
+      return;
+    }
+    console.log(chalk.gray(`[Auth] Purga por tormenta de descifrado diferida: cola de avisos ocupada (intento ${purgeDiferidaIntentos}/5).`));
+    purgeDiferidaTimer = setTimeout(intentar, 90_000);
+    purgeDiferidaTimer.unref?.();
+  };
+  if (colaAvisosOcupada()) {
+    console.log(chalk.gray('[Auth] Tormenta de fallos de descifrado: purga diferida hasta que la cola de avisos esté libre.'));
+    purgeDiferidaTimer = setTimeout(intentar, 90_000);
+    purgeDiferidaTimer.unref?.();
+  } else {
+    intentar();
+  }
+}
+
 async function handleDecryptFailed(info) {
   if (this && this !== global.conn) return;
   if (isIgnorableDecryptFailure(info)) return;
@@ -610,9 +658,8 @@ async function handleDecryptFailed(info) {
   }
 
   if (verdict.shouldPurgeAndReconnect && !terminalSession && !shutdownStarted) {
-    console.log(chalk.yellow('[Auth] Tormenta de fallos de descifrado; purgando caché efímera de RikkaSession (conservando creds.json) y reconectando...'));
     pendingEphemeralPurge = true;
-    scheduleSocketReconnect('decrypt-storm');
+    programarPurgeDiferida();
   }
 }
 

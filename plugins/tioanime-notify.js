@@ -160,6 +160,14 @@ async function enviarConReintento(chatId, contenido, opts) {
 
 async function reportTioError(conn, context, error) {
   const message = error instanceof Error ? error.message : String(error || 'Error desconocido')
+  // Error de conexión en curso de reintento: solo queda en el log. La cola
+  // reintenta el episodio sola; avisar al owner en cada intento es el spam
+  // de 🚨 que CID no quiere ver (Zombie ep. 8, 28 nov 2026). Los errores que
+  // NO son de conexión sí se avisan (son problemas reales).
+  if (ES_ERROR_CONEXION.test(message)) {
+    console.error(`[tioanime-notify] ${context}: ${message} (conexión; se reintentará)`)
+    return
+  }
   const stack = error instanceof Error && error.stack
     ? error.stack.split('\n').slice(0, 4).join('\n')
     : ''

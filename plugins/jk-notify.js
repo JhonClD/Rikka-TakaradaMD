@@ -2043,7 +2043,7 @@ async function procesarCola() {
             removeQueueItem(item)
             finished = true
             try {
-              await global.jkConn?.sendMessage(chatId, {
+              await enviarConReintento(chatId, {
                 text: `❌ Error enviando *${ep.titulo}* ep *${zeroPad(ep.epNum)}*:\n${err.message}`,
               })
             } catch (_) {}

@@ -531,6 +531,9 @@ async function enviarConReintento(chatId, contenido, opts) {
 function reportDbsError(conn, context, error) {
   const message = error instanceof Error ? error.message : String(error || 'Error desconocido')
   console.error(`[dbs-notify] ${context}: ${message}`)
+  // Error de conexión en curso de reintento: solo queda en el log, sin
+  // avisar al owner (la cola reintenta sola).
+  if (ES_ERROR_CONEXION.test(message)) return
   return enviarConReintento(ERROR_OWNER_JID, {
     text: `🚨 *Error en DBS Notify*\n📍 *Contexto:* ${context}\n💬 *Mensaje:* ${message}`.slice(0, 4000),
   }).catch(() => {})
