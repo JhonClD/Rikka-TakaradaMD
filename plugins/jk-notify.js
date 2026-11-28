@@ -125,6 +125,50 @@ const sleep = (ms, signal) => {
   })
 }
 
+// Socket vivo + envío con reintentos (mismo problema que tioanime-notify,
+// 28 nov 2026): el `conn` capturado al inicio de un envío largo queda muerto
+// si el socket se cae en medio (descarga de minutos); cada envío resuelve el
+// socket vivo en ese momento y verifica que el WS esté realmente abierto.
+function socketSirve(sock) {
+  if (!sock || typeof sock.sendMessage !== 'function') return false
+  const ws = sock.ws
+  if (ws) {
+    if (typeof ws.isOpen === 'boolean') return ws.isOpen
+    if (typeof ws.readyState === 'number') return ws.readyState === 1
+  }
+  return true
+}
+
+function socketVivo() {
+  const actual = global.conn
+  if (socketSirve(actual)) return actual
+  const respaldo = global.jkConn
+  if (socketSirve(respaldo)) return respaldo
+  return null
+}
+
+const ES_ERROR_CONEXION = /connection closed|stream errored|timed out|econnreset|econnrefused|socket hang up|precondition required|connection lost|websocket.*closed|not connected/i
+const REINTENTO_ESPERAS_MS = [0, 10_000, 30_000, 60_000]
+
+async function enviarConReintento(chatId, contenido, opts) {
+  let ultimoError = null
+  for (let i = 0; i < REINTENTO_ESPERAS_MS.length; i++) {
+    if (i > 0) await sleep(REINTENTO_ESPERAS_MS[i])
+    const live = socketVivo()
+    if (!live) {
+      ultimoError = new Error('Connection Closed')
+      continue
+    }
+    try {
+      return await live.sendMessage(chatId, contenido, opts)
+    } catch (e) {
+      ultimoError = e instanceof Error ? e : new Error(String(e))
+      if (!ES_ERROR_CONEXION.test(ultimoError.message)) throw ultimoError
+    }
+  }
+  throw ultimoError || new Error('Connection Closed')
+}
+
 function createAbortError(message = 'Operación cancelada') {
   const err = new Error(message)
   err.name = 'AbortError'
@@ -1905,8 +1949,8 @@ async function enviarEpisodio(chatId, ep, conn) {
 
     const ahora = formatClock()
     const caption = `*✨Nuevo Episodio ✨*\n━━━━━━━━━━━━━━━━━━━━━\n> 🇯🇵 ${titulo}\n> 🆕 Capítulo: *${epNum}*\n> 🕐 Publicado: *${ahora}*\n> 🌐 Ver online: ${epUrl}\n> 📡 Fuente: *${SOURCE_LABEL}*\n━━━━━━━━━━━━━━━━━━━━━\n✅ _INICIANDO DESCARGA..._`
-    if (coverBuffer) await conn.sendMessage(chatId, { image: coverBuffer, caption })
-    else await conn.sendMessage(chatId, { text: caption })
+    if (coverBuffer) await enviarConReintento(chatId, { image: coverBuffer, caption })
+    else await enviarConReintento(chatId, { text: caption })
 
     let videoPath = null
     const errores = []
@@ -1936,7 +1980,7 @@ async function enviarEpisodio(chatId, ep, conn) {
     let jpegThumbnail
     try { jpegThumbnail = await jpegThumbnailLibrary.createJpegThumbnail(videoPath) } catch (_) {}
 
-    await conn.sendMessage(chatId, {
+    await enviarConReintento(chatId, {
       document: { url: videoPath },
       fileName,
       mimetype: 'video/mp4',
@@ -1967,7 +2011,7 @@ async function procesarCola() {
 
       let finished = false
       for (let intento = 1; intento <= 3 && !finished; intento += 1) {
-        const conn = global.jkConn
+        const conn = socketVivo()
         if (!conn) {
           await sleep(180_000)
           continue
@@ -2043,7 +2087,7 @@ async function checkNuevosEpisodios(chatId, conn, { throwOnError = false } = {})
 
     if (nuevos.length > 1) {
       try {
-        await conn.sendMessage(chatId, {
+        await enviarConReintento(chatId, {
           text: `📋 *${nuevos.length} episodios nuevos detectados*\n\n` +
             nuevos.map((e, i) => `${i + 1}. *${e.titulo}* — Ep ${zeroPad(e.epNum)} [${SOURCE_LABEL}]`).join('\n') +
             '\n\n⏳ _Se enviarán de uno en uno..._',

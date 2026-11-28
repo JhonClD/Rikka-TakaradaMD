@@ -105,12 +105,57 @@ global.tioSourceStatus    = global.tioSourceStatus    || {
 // reconexión silenciosa puede seguir apuntando al socket viejo ya cerrado:
 // el bot se ve "conectado" pero cada envío de tioanime falla con
 // "Connection Closed" (27 nov 2026). Resolver el socket en cada envío.
+//
+// Pero resolverlo no basta: enviarEpisodio tarda minutos (descarga +
+// compresión 360p) y el socket puede caerse EN MEDIO del trabajo; el `conn`
+// capturado al inicio queda muerto y todos los envíos fallan (28 nov 2026,
+// ep. 8 Zombie Sagashitemasu). Por eso cada envío resuelve el socket vivo
+// en ese momento (enviarConReintento) y verifica que el WebSocket esté
+// realmente abierto, no solo que exista `sendMessage`.
+function socketSirve(sock) {
+  if (!sock || typeof sock.sendMessage !== 'function') return false
+  const ws = sock.ws
+  if (ws) {
+    // main.js usa `ws.isOpen` en su watchdog de salud para lo mismo.
+    if (typeof ws.isOpen === 'boolean') return ws.isOpen
+    if (typeof ws.readyState === 'number') return ws.readyState === 1
+  }
+  return true
+}
+
 function socketVivo() {
   const actual = global.conn
-  if (actual && typeof actual.sendMessage === 'function') return actual
+  if (socketSirve(actual)) return actual
   const respaldo = global.tioConn
-  if (respaldo && typeof respaldo.sendMessage === 'function') return respaldo
+  if (socketSirve(respaldo)) return respaldo
   return null
+}
+
+const ES_ERROR_CONEXION = /connection closed|stream errored|timed out|econnreset|econnrefused|socket hang up|precondition required|connection lost|websocket.*closed|not connected/i
+// 4 intentos en ~100 s: cubre la caída, el ciclo del watchdog de salud
+// (60 s) y la reconexión. Cada intento resuelve el socket vivo de nuevo.
+const REINTENTO_ESPERAS_MS = [0, 10_000, 30_000, 60_000]
+const sleep = (ms) => new Promise(r => setTimeout(r, ms))
+
+// Envía resolviendo el socket vivo en cada intento y reintentando solo los
+// errores de conexión. Los demás errores se lanzan de inmediato.
+async function enviarConReintento(chatId, contenido, opts) {
+  let ultimoError = null
+  for (let i = 0; i < REINTENTO_ESPERAS_MS.length; i++) {
+    if (i > 0) await sleep(REINTENTO_ESPERAS_MS[i])
+    const live = socketVivo()
+    if (!live) {
+      ultimoError = new Error('Connection Closed')
+      continue
+    }
+    try {
+      return await live.sendMessage(chatId, contenido, opts)
+    } catch (e) {
+      ultimoError = e instanceof Error ? e : new Error(String(e))
+      if (!ES_ERROR_CONEXION.test(ultimoError.message)) throw ultimoError
+    }
+  }
+  throw ultimoError || new Error('Connection Closed')
 }
 
 async function reportTioError(conn, context, error) {
@@ -124,13 +169,8 @@ async function reportTioError(conn, context, error) {
     `💬 *Mensaje:* ${message}`,
     stack && `\n\`\`\`\n${stack}\n\`\`\``,
   ].filter(Boolean).join('\n')
-  const target = socketVivo() || conn || global.tioConn
-  if (!target?.sendMessage) {
-    console.error(`[tioanime-notify] ${context}: ${message}`)
-    return
-  }
   try {
-    await target.sendMessage(ERROR_OWNER_JID, { text: text.slice(0, 4000) })
+    await enviarConReintento(ERROR_OWNER_JID, { text: text.slice(0, 4000) })
   } catch (notifyError) {
     console.error(`[tioanime-notify] No se pudo avisar el error al owner: ${notifyError.message}`)
     console.error(`[tioanime-notify] ${context}: ${message}`)
@@ -196,12 +236,12 @@ function getRecipientChatIds(extra = []) {
 }
 
 async function avisarNuevosEpisodiosAlCentral(nuevos, conn) {
-  if (!Array.isArray(nuevos) || !nuevos.length || !conn?.sendMessage) return
+  if (!Array.isArray(nuevos) || !nuevos.length) return
   const resumen = nuevos
     .map((ep, index) => `${index + 1}. *${ep.titulo}* — Ep ${zeroPad(ep.epNum)}${ep.fuente === 'latanime' ? ' [LatAnime]' : ' [TioAnime]'}`)
     .join('\n')
   try {
-    await conn.sendMessage(CENTRAL_CHAT_ID, {
+    await enviarConReintento(CENTRAL_CHAT_ID, {
       text: `📋 *${nuevos.length} episodios nuevos detectados*\n\n${resumen}\n\n⏳ _Se descargarán una sola vez desde el grupo central..._`,
     })
   } catch (error) {
@@ -1337,10 +1377,15 @@ function getSupportedServers(servers, fuente) {
     .filter(server => allowed.includes(server.nombre))
 }
 
-async function enviarEpisodio(chatIds, ep, conn) {
+async function enviarEpisodio(chatIds, ep, conn, opts = {}) {
   const { titulo, epNum, epUrl, imgUrl, slug = '', fuente = 'tioanime', idioma = 'latino' } = ep
   const recipients = [...new Set((Array.isArray(chatIds) ? chatIds : [chatIds]).filter(Boolean))]
   if (!recipients.length) throw new Error('No hay grupos receptores configurados')
+  // Reintento de la cola tras un fallo de conexión: no reenviar lo que ya
+  // llegó (evita duplicados) y enviar solo lo que falta.
+  const yaEnviado = opts.alreadySent || {}
+  const originalYa = new Set(yaEnviado.original || [])
+  const enviado360Ya = new Set(yaEnviado['360'] || [])
   const fileName = buildFileName(titulo, epNum, fuente, idioma, slug)
   
   // [CORRECCIÓN 2] Usar carpeta local segura para descargar y evitar ENOSPC
@@ -1360,7 +1405,7 @@ async function enviarEpisodio(chatIds, ep, conn) {
     if (!srvs.length) {
       console.log(`[tioanime-notify] 📭 Sin servidores compatibles para "${titulo}" ep ${epNum}; se avisará únicamente al grupo central.`)
       try {
-        await conn.sendMessage(CENTRAL_CHAT_ID, {
+        await enviarConReintento(CENTRAL_CHAT_ID, {
           text: [
             '⚠️ *Episodio detectado sin servidor disponible*',
             '',
@@ -1394,7 +1439,7 @@ async function enviarEpisodio(chatIds, ep, conn) {
       }
       if (coverBuffer && recipients.includes(CENTRAL_CHAT_ID)) {
         try {
-          await conn.sendMessage(CENTRAL_CHAT_ID, {
+          await enviarConReintento(CENTRAL_CHAT_ID, {
             image: coverBuffer,
             hd: true,
           })
@@ -1473,14 +1518,15 @@ async function enviarEpisodio(chatIds, ep, conn) {
       const enviadosOriginal = []
       for (const chatId of recipients) {
         try {
+          if (originalYa.has(chatId)) { enviadosOriginal.push(chatId); continue }
           if (coverBuffer && !(chatId === CENTRAL_CHAT_ID && centralCoverSent)) {
             try {
-              await conn.sendMessage(chatId, { image: coverBuffer, hd: true })
+              await enviarConReintento(chatId, { image: coverBuffer, hd: true })
             } catch (coverError) {
               console.error(`[tioanime-notify] No se pudo enviar la portada a ${chatId}: ${coverError.message}`)
             }
           }
-          await conn.sendMessage(chatId, {
+          await enviarConReintento(chatId, {
             document   : { url: videoPath },
             fileLength : videoSize,
             fileName,
@@ -1500,15 +1546,20 @@ async function enviarEpisodio(chatIds, ep, conn) {
       console.log(`[tioanime-notify] 🚀 Enviado original a ${enviadosOriginal.length}/${recipients.length} grupo(s): ${fileName}`)
 
       const fallidos360 = []
-      for (const chatId of recipients) {
+      const enviados360 = []
+      // Solo a los grupos que recibieron el original: sin original, el 360p
+      // solo no sirve y el reintento entregaría todo junto.
+      for (const chatId of enviadosOriginal) {
+        if (enviado360Ya.has(chatId)) continue
         try {
-          await conn.sendMessage(chatId, {
+          await enviarConReintento(chatId, {
             document   : { url: video360Path },
             fileLength : video360Size,
             fileName   : fileName360,
             mimetype   : 'video/mp4',
             jpegThumbnail: jpegThumbnail360,
           })
+          enviados360.push(chatId)
         } catch (sendError) {
           fallidos360.push(chatId)
           console.error(`[tioanime-notify] No se pudo enviar la versión 360p a ${chatId}: ${sendError.message}`)
@@ -1516,42 +1567,51 @@ async function enviarEpisodio(chatIds, ep, conn) {
         }
       }
       if (fallidos360.length > 0) {
-        // El original ya se entregó: avisar solo a los afectados y dar el episodio por resuelto.
+        // El original ya se entregó: avisar solo a los afectados y lanzar un
+        // error de conexión para que la cola REINTENTE el episodio (sin
+        // reenviar lo que ya llegó, vía tioAlreadySent) en lugar de darlo
+        // por resuelto y perder el 360p para siempre.
         for (const chatId of fallidos360) {
           try {
-            await conn.sendMessage(chatId, {
+            await enviarConReintento(chatId, {
               text: `⚠️ El original de *${titulo}* ep. *${zeroPad(epNum)}* se envió, pero falló la versión 360p.`,
             })
           } catch (noticeError) {
             console.error(`[tioanime-notify] No se pudo avisar del fallo 360p a ${chatId}: ${noticeError.message}`)
           }
         }
-        console.warn(`[tioanime-notify] 360p no llegó a ${fallidos360.length}/${recipients.length} grupo(s)`)
+        const err360 = new Error(`Connection Closed: 360p no llegó a ${fallidos360.length}/${enviadosOriginal.length} grupo(s)`)
+        err360.tioAlreadySent = { original: [...enviadosOriginal], '360': [...enviados360] }
+        err360.tioRecipientNoticeSent = true
+        throw err360
       } else {
-        console.log(`[tioanime-notify] 🚀 Enviado /dw4 360p a ${recipients.length} grupo(s): ${fileName360}`)
+        console.log(`[tioanime-notify] 🚀 Enviado /dw4 360p a ${enviadosOriginal.length} grupo(s): ${fileName360}`)
       }
     } catch (error) {
       const retryError = error instanceof Error ? error : new Error(String(error))
       console.error(`[tioanime-notify] No se pudo completar la entrega de ${fileName}: ${retryError.message}`)
       void reportTioError(conn, `Compresión o entrega — ${titulo} ep. ${epNum}`, retryError)
-      // originalSent === true no ocurre aquí (el 360p ya no lanza); este aviso cubre el fallo de entrega total.
-      try {
-        for (const chatId of recipients) {
-          try {
-            await conn.sendMessage(chatId, {
-              text: originalSent
-                ? `⚠️ El original de *${titulo}* ep. *${zeroPad(epNum)}* se envió, pero falló la versión 360p.`
-                : `⚠️ No se pudieron completar los envíos de *${titulo}* ep. *${zeroPad(epNum)}*.`,
-            })
-          } catch (noticeError) {
-            console.error(`[tioanime-notify] No se pudo notificar el fallo de envío a ${chatId}: ${noticeError.message}`)
-            void reportTioError(conn, `Aviso de fallo de envío — ${titulo} ep. ${epNum}`, noticeError)
+      // Si el error ya avisó a los afectados (fallo parcial del 360p), no
+      // avisar de nuevo a todos los grupos.
+      if (!retryError.tioRecipientNoticeSent) {
+        try {
+          for (const chatId of recipients) {
+            try {
+              await enviarConReintento(chatId, {
+                text: originalSent
+                  ? `⚠️ El original de *${titulo}* ep. *${zeroPad(epNum)}* se envió, pero falló la versión 360p.`
+                  : `⚠️ No se pudieron completar los envíos de *${titulo}* ep. *${zeroPad(epNum)}*.`,
+              })
+            } catch (noticeError) {
+              console.error(`[tioanime-notify] No se pudo notificar el fallo de envío a ${chatId}: ${noticeError.message}`)
+              void reportTioError(conn, `Aviso de fallo de envío — ${titulo} ep. ${epNum}`, noticeError)
+            }
           }
+          retryError.tioRecipientNoticeSent = true
+        } catch (noticeError) {
+          console.error(`[tioanime-notify] No se pudo notificar el fallo: ${noticeError.message}`)
+          void reportTioError(conn, `Aviso de fallo — ${titulo} ep. ${epNum}`, noticeError)
         }
-        retryError.tioRecipientNoticeSent = true
-      } catch (noticeError) {
-        console.error(`[tioanime-notify] No se pudo notificar el fallo: ${noticeError.message}`)
-        void reportTioError(conn, `Aviso de fallo — ${titulo} ep. ${epNum}`, noticeError)
       }
       throw retryError
     }
@@ -1634,7 +1694,7 @@ async function procesarCola() {
           manual,
         }
         try {
-          const enviado = await enviarEpisodio(recipients, ep, connActivo)
+          const enviado = await enviarEpisodio(recipients, ep, connActivo, { alreadySent: item.alreadySent })
           if (!enviado) {
             // Sin servidores compatibles: no reenviar en cada sondeo durante 6 h.
             quitarItemActual()
@@ -1670,12 +1730,15 @@ async function procesarCola() {
           global.tioQueuedIds.delete(`${chatId}:${ep.id}`)
         } catch (err) {
           void reportTioError(connActivo, `Cola de episodios — ${ep.titulo} ep. ${ep.epNum}`, err)
+          // Lo que ya llegó (original/360p por grupo) se guarda en el ítem
+          // para que el reintento no lo reenvíe.
+          if (err.tioAlreadySent) item.alreadySent = err.tioAlreadySent
           const esConexion = /connection closed|stream errored|timed out|econnreset|econnrefused|socket hang up|precondition required/i.test(err.message)
           if (esConexion && intentos < MAX_REINTENTOS) {
             await new Promise(r => setTimeout(r, ESPERA_REINTENTO * intentos))
           } else if (esConexion) {
             quitarItemActual()
-            global.tioEpisodeQueue.push({ chatId, ep, manual, recipients })
+            global.tioEpisodeQueue.push({ chatId, ep, manual, recipients, alreadySent: item.alreadySent })
             await new Promise(r => setTimeout(r, ESPERA_REQUEUEUE))
             break
           } else {
@@ -1685,9 +1748,8 @@ async function procesarCola() {
             if (!manual) registrarFalloEpisodio(ep.id)
             if (!err.tioRecipientNoticeSent) {
               try {
-                const connErr = socketVivo()
                 for (const recipient of recipients) {
-                  if (connErr) await connErr.sendMessage(recipient, { text: `❌ Error enviando *${ep.titulo}* ep *${zeroPad(ep.epNum)}*:\n${err.message}` })
+                  await enviarConReintento(recipient, { text: `❌ Error enviando *${ep.titulo}* ep *${zeroPad(ep.epNum)}*:\n${err.message}` })
                 }
               } catch (_) {}
             }

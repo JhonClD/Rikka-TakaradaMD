@@ -478,11 +478,60 @@ const jobResults = new Map()
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
+// Socket vivo + envío con reintentos (mismo problema que tioanime-notify,
+// 28 nov 2026): el `conn` capturado al inicio de un envío largo queda muerto
+// si el socket se cae en medio (descarga/compresión de minutos); cada envío
+// resuelve el socket vivo en ese momento y verifica que el WS esté realmente
+// abierto, no solo que exista `sendMessage`.
+function socketSirve(sock) {
+  if (!sock || typeof sock.sendMessage !== 'function') return false
+  const ws = sock.ws
+  if (ws) {
+    if (typeof ws.isOpen === 'boolean') return ws.isOpen
+    if (typeof ws.readyState === 'number') return ws.readyState === 1
+  }
+  return true
+}
+
+function socketVivo() {
+  const actual = global.conn
+  if (socketSirve(actual)) return actual
+  const respaldo = global.dbsConn
+  if (socketSirve(respaldo)) return respaldo
+  return null
+}
+
+const ES_ERROR_CONEXION = /connection closed|stream errored|timed out|econnreset|econnrefused|socket hang up|precondition required|connection lost|websocket.*closed|not connected/i
+const REINTENTO_ESPERAS_MS = [0, 10_000, 30_000, 60_000]
+
+// Ejecuta `fn` con el socket vivo, reintentando solo errores de conexión.
+async function conSocketVivo(fn) {
+  let ultimoError = null
+  for (let i = 0; i < REINTENTO_ESPERAS_MS.length; i++) {
+    if (i > 0) await sleep(REINTENTO_ESPERAS_MS[i])
+    const live = socketVivo()
+    if (!live) {
+      ultimoError = new Error('Connection Closed')
+      continue
+    }
+    try {
+      return await fn(live)
+    } catch (e) {
+      ultimoError = e instanceof Error ? e : new Error(String(e))
+      if (!ES_ERROR_CONEXION.test(ultimoError.message)) throw ultimoError
+    }
+  }
+  throw ultimoError || new Error('Connection Closed')
+}
+
+async function enviarConReintento(chatId, contenido, opts) {
+  return conSocketVivo(live => live.sendMessage(chatId, contenido, opts))
+}
+
 function reportDbsError(conn, context, error) {
   const message = error instanceof Error ? error.message : String(error || 'Error desconocido')
   console.error(`[dbs-notify] ${context}: ${message}`)
-  if (!conn?.sendMessage) return
-  return conn.sendMessage(ERROR_OWNER_JID, {
+  return enviarConReintento(ERROR_OWNER_JID, {
     text: `🚨 *Error en DBS Notify*\n📍 *Contexto:* ${context}\n💬 *Mensaje:* ${message}`.slice(0, 4000),
   }).catch(() => {})
 }
@@ -1512,10 +1561,12 @@ function limpiarTempViejos() {
 }
 
 async function reenviarDesdeCentral(conn, centralMessage, recipient, fallbackMessage) {
-  if (typeof conn.copyNForward === 'function' && centralMessage) {
-    return conn.copyNForward(recipient, centralMessage, true)
-  }
-  return conn.sendMessage(recipient, fallbackMessage)
+  return conSocketVivo(async (live) => {
+    if (typeof live.copyNForward === 'function' && centralMessage) {
+      return live.copyNForward(recipient, centralMessage, true)
+    }
+    return live.sendMessage(recipient, fallbackMessage)
+  })
 }
 
 async function resolverImagenEpisodio(ep) {
@@ -1609,7 +1660,7 @@ async function enviarEpisodio(chatId, ep, conn, { preview = false } = {}) {
   if (preview) {
     const previewImage = await resolverImagenAniList(ep) || await resolverImagenEpisodio(ep)
     if (previewImage) {
-      const previewMessage = await conn.sendMessage(central, {
+      const previewMessage = await enviarConReintento(central, {
         image: { url: previewImage },
       })
       for (const recipient of otherRecipients) {
@@ -1663,7 +1714,7 @@ async function enviarEpisodio(chatId, ep, conn, { preview = false } = {}) {
   const sizeTexto = fmtBytes(fs.statSync(videoPath).size)
   let jpegThumbnail
   try { jpegThumbnail = await jpegThumbnailLibrary.createJpegThumbnail(videoPath) } catch (_) {}
-  const originalMessage = await conn.sendMessage(central, {
+  const originalMessage = await enviarConReintento(central, {
       document: { url: videoPath },
       fileName: downloadedFileName,
       mimetype: 'video/mp4',
@@ -1686,7 +1737,7 @@ async function enviarEpisodio(chatId, ep, conn, { preview = false } = {}) {
   try {
     await compressDw4(videoPath, video360Path, { label: 'DW4 AnimeDBS' })
     const jpegThumbnail360 = await jpegThumbnailLibrary.createJpegThumbnail(video360Path)
-    const reducedMessage = await conn.sendMessage(central, {
+    const reducedMessage = await enviarConReintento(central, {
         document: { url: video360Path },
         fileName: fileName360,
         mimetype: 'video/mp4',
@@ -1706,7 +1757,7 @@ async function enviarEpisodio(chatId, ep, conn, { preview = false } = {}) {
     await reportDbsError(conn, `Versión 360p de ${titulo} ep. ${epNum}`, error)
     for (const recipient of recipients) {
       try {
-        await conn.sendMessage(recipient, { text: `⚠️ El original de *${titulo}* ep. *${zeroPad(epNum)}* fue enviado, pero falló la versión 360p.` })
+        await enviarConReintento(recipient, { text: `⚠️ El original de *${titulo}* ep. *${zeroPad(epNum)}* fue enviado, pero falló la versión 360p.` })
       } catch (_) {}
     }
   } finally {
@@ -1775,7 +1826,7 @@ async function procesarCola() {
           releaseEpisodeDirIfIdle(ep)
           break
         }
-        const conn = global.dbsConn
+        const conn = socketVivo()
         if (!conn) {
           await sleep(ESPERA_REINTENTO)
           continue
@@ -1807,7 +1858,7 @@ async function procesarCola() {
             await reportDbsError(conn, `Entrega de ${ep.titulo} ep. ${ep.epNum}`, error)
             for (const chatId of activeRecipients) {
               try {
-                await conn.sendMessage(chatId, { text: `❌ Error enviando *${ep.titulo}* ep *${zeroPad(ep.epNum)}*:\n${error.message}` })
+                await enviarConReintento(chatId, { text: `❌ Error enviando *${ep.titulo}* ep *${zeroPad(ep.epNum)}*:\n${error.message}` })
               } catch (_) {}
             }
             sent = true
