@@ -2203,8 +2203,8 @@ const handler = async (m, { conn, text, usedPrefix, command, isOwner }) => {
   }
 
   if (command === 'tioexample') {
-    const cantidad = Math.min(Math.max(parseInt(text?.trim()) || 1, 1), 10)
-    await m.reply(`🔍 Obteniendo los *${cantidad}* episodio(s) más reciente(s) de *TioAnime*...`)
+    const raw = text?.trim() || ''
+    const num = parseInt(raw)
 
     let lista = []
     try {
@@ -2212,18 +2212,22 @@ const handler = async (m, { conn, text, usedPrefix, command, isOwner }) => {
       if (!lista.length) return m.reply(`❌ Sin episodios de TioAnime disponibles. Intenta más tarde.`)
     } catch (err) { return m.reply(`❌ Error: ${err.message}`) }
 
-    const seleccion = lista.slice(0, cantidad)
-    if (seleccion.length > 1) {
-      await m.reply(`📋 *${seleccion.length} episodios seleccionados (TioAnime):*\n\n` + seleccion.map((e, i) => `${i + 1}. *${e.titulo}* — Ep ${zeroPad(e.epNum)}`).join('\n') + `\n\n⏳ _Se enviarán de uno en uno..._`)
+    // Sin número: lista de los 10 más recientes para elegir
+    if (!raw) {
+      const top = lista.slice(0, 10)
+      return m.reply(`📋 *10 episodios más recientes (TioAnime):*\n\n` + top.map((e, i) => `${i + 1}. *${e.titulo}* — Ep ${zeroPad(e.epNum)}`).join('\n') + `\n\n👉 Para enviar uno, usa *${usedPrefix}tioexample <número>*\nEj: *${usedPrefix}tioexample 3* envía el #3 de la lista.`)
     }
 
-    for (const ep of seleccion) {
-      const queueId = `${m.chat}:${ep.id}`
-      if (global.tioQueuedIds.has(queueId)) continue
-      const recipients = m.chat === CENTRAL_CHAT_ID ? getRecipientChatIds() : [m.chat]
-      global.tioEpisodeQueue.push({ chatId: m.chat, ep, manual: true, recipients })
-      global.tioQueuedIds.add(queueId)
-    }
+    // Con número: envía solo ese episodio de la lista
+    if (!Number.isInteger(num) || num < 1 || num > 10) return m.reply(`❌ Usa un número del *1* al *10*.\nEj: *${usedPrefix}tioexample 3*`)
+    const ep = lista[num - 1]
+    if (!ep) return m.reply(`❌ No hay episodio #${num} en la lista de los 10 más recientes.`)
+    const queueId = `${m.chat}:${ep.id}`
+    if (global.tioQueuedIds.has(queueId)) return m.reply(`⏳ *${ep.titulo}* — Ep ${zeroPad(ep.epNum)} ya está en cola.`)
+    const recipients = m.chat === CENTRAL_CHAT_ID ? getRecipientChatIds() : [m.chat]
+    global.tioEpisodeQueue.push({ chatId: m.chat, ep, manual: true, recipients })
+    global.tioQueuedIds.add(queueId)
+    await m.reply(`📤 Enviando *${ep.titulo}* — Ep ${zeroPad(ep.epNum)}...`)
     procesarCola().catch(e => console.error(`[tioanime-notify] Error en tioexample: ${e.message}`))
     return
   }
