@@ -37,7 +37,7 @@ import { generateWAMessageFromContent, getDevice } from 'baileys'
 
 const ANIMEDBS_URL        = 'https://www.animedbs.online'
 const DBS_DIRECTORY_URL   = `${ANIMEDBS_URL}/anime/?status=&type=&order=update`
-const DBS_DIRECTORY_LIMIT = 12
+const DBS_DIRECTORY_LIMIT = 20
 const ANILIST_URL         = 'https://graphql.anilist.co'
 
 const DB_DIR = DATA_DIR
@@ -455,7 +455,7 @@ function esErrorDeBloqueo(error) {
 // Se exportan para que tests/dbs-notify.test.js pueda probar el cliente sin
 // otra copia del código. `main.js` registra `module.default || module`, así que
 // estos named exports no cambian cómo se carga el plugin en el bot.
-export { fetchDbs, esErrorDeBloqueo, DBS_HEADERS }
+export { fetchDbs, esErrorDeBloqueo, DBS_HEADERS, parsePublishedAt, publishedAtFromPage, parseHomePage, createEpisodeCollector, sortEpisodes }
 
 
 // ─── Estado global ────────────────────────────────────────────────────────────
@@ -715,10 +715,22 @@ function cleanTitle(titulo, epNum) {
 }
 
 function parsePublishedAt(text) {
-  const match = String(text || '').match(/(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})/)
-  if (!match) return 0
-  const timestamp = Date.parse(`${match[1].replace(' ', 'T')}-05:00`)
-  return Number.isFinite(timestamp) ? timestamp : 0
+  const raw = String(text || '')
+  const match = raw.match(/(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})/)
+  if (match) {
+    const timestamp = Date.parse(`${match[1].replace(' ', 'T')}-05:00`)
+    if (Number.isFinite(timestamp)) return timestamp
+  }
+  // El sitio publica la fecha como DD/MM/YYYY (p. ej. "28/11/2026" en el
+  // .year de la ficha del episodio). Sin hora, se toma el inicio de ese día.
+  // Antes solo se aceptaba YYYY-MM-DD HH:MM:SS, así que ninguna ficha daba
+  // fecha y el orden caía al último desempate (número de episodio).
+  const dmy = raw.match(/(\d{2})\/(\d{2})\/(\d{4})/)
+  if (dmy) {
+    const timestamp = Date.parse(`${dmy[3]}-${dmy[2]}-${dmy[1]}T00:00:00-05:00`)
+    if (Number.isFinite(timestamp)) return timestamp
+  }
+  return 0
 }
 
 function episodeAgeSeconds(text) {
@@ -993,12 +1005,15 @@ function sortEpisodes(collector) {
     .sort((a, b) => {
       const publishedA = Math.max(...a.map(ep => ep.publishedAt || 0))
       const publishedB = Math.max(...b.map(ep => ep.publishedAt || 0))
-      if (publishedA && publishedB && publishedA !== publishedB) return publishedB - publishedA
-      if (publishedA !== publishedB) return publishedA ? -1 : 1
+      if (publishedA !== publishedB) return publishedB - publishedA
       const ageA = Math.min(...a.map(ep => ep.ageSeconds ?? Number.POSITIVE_INFINITY))
       const ageB = Math.min(...b.map(ep => ep.ageSeconds ?? Number.POSITIVE_INFINITY))
       if (ageA !== ageB) return ageA - ageB
-      return Math.max(...b.map(ep => ep.epNum)) - Math.max(...a.map(ep => ep.epNum))
+      // Sin fecha ni edad, el orden de la portada ya es el de más reciente:
+      // nunca desempatar por número de episodio (el ep 21 de una serie larga
+      // no es más reciente que el ep 7 de una nueva). Array.sort es estable,
+      // así que devolver 0 conserva el orden del sitio.
+      return 0
     })
     .flatMap(grupo => grupo.sort((a, b) => (a.idioma === 'latino' ? 0 : 1) - (b.idioma === 'latino' ? 0 : 1)))
   collector.lista.splice(0, collector.lista.length, ...priorizados)

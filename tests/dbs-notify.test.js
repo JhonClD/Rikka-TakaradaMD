@@ -42,7 +42,7 @@ function ejecutar() {
 // que un 5xx sí se reintenta. No se toca la red real.
 //
 // El plugin exporta estas piezas solo para pruebas: al bot le llega el default.
-const { fetchDbs, esErrorDeBloqueo, DBS_HEADERS } = await import('../plugins/dbs-notify.js')
+const { fetchDbs, esErrorDeBloqueo, DBS_HEADERS, parsePublishedAt, createEpisodeCollector, sortEpisodes } = await import('../plugins/dbs-notify.js')
 
 function servidorWaf(comportamiento) {
   const estado = { peticiones: [], intentos: 0 }
@@ -233,4 +233,45 @@ test('dbsstatus resume el estado sin romperse', { timeout: 150_000 }, async () =
   assert.match(estado, /Estado AnimeDBS/)
   assert.match(estado, /Activo/)
   assert.match(estado, /Último chequeo/)
+})
+
+// ─── Orden del catálogo (fechas reales del sitio) ────────────────────────────
+//
+// Regresión del 29/11/2026: /dbsexample 1 daba Uchi no Otouto-domo ep 21 como
+// el más reciente, cuando la portada lo trae en el puesto 15 (el primero es
+// Dreamland ep 7). Causa: la ficha del episodio publica la fecha como
+// DD/MM/YYYY ("28/11/2026" en .year) y parsePublishedAt solo aceptaba
+// YYYY-MM-DD HH:MM:SS, así que publishedAt era 0 para todos; la portada ya
+// no trae "hace X" (ageSeconds infinito para todos) y el último desempate
+// ordenaba por número de episodio descendente: 21 > 10 > 9 > 8 > 7.
+test('parsePublishedAt lee la fecha DD/MM/YYYY de la ficha del episodio', () => {
+  const dreamland = parsePublishedAt('28/11/2026  · Dreamland')
+  const uchi = parsePublishedAt('27/11/2026  · Uchi no Otouto-domo ga Sumimasen')
+  assert.ok(dreamland > 0, '28/11/2026 debe dar fecha')
+  assert.ok(uchi > 0, '27/11/2026 debe dar fecha')
+  assert.ok(dreamland > uchi, 'el 28/11 es más reciente que el 27/11')
+  // El formato viejo sigue funcionando.
+  assert.ok(parsePublishedAt('2026-11-28 10:00:00') > 0)
+  assert.equal(parsePublishedAt('sin fecha aquí'), 0)
+  assert.equal(parsePublishedAt(''), 0)
+})
+
+test('el catálogo ordena por fecha real, no por número de episodio', () => {
+  const collector = createEpisodeCollector()
+  // Orden de la portada: Dreamland 7, Kashita 9, Uchi 21.
+  collector.add({ href: 'https://www.animedbs.online/dreamland-episodio-7/', title: 'Dreamland', epNum: 7, publishedAt: parsePublishedAt('28/11/2026') })
+  collector.add({ href: 'https://www.animedbs.online/kashita-maryoku-wa-revo-barai-de-kyousei-choushuu-episodio-9/', title: 'Kashita Maryoku wa Revo Barai de Kyousei Choushuu', epNum: 9, publishedAt: parsePublishedAt('28/11/2026') })
+  collector.add({ href: 'https://www.animedbs.online/uchi-no-otouto-domo-ga-sumimasen-episodio-21/', title: 'Uchi no Otouto-domo ga Sumimasen', epNum: 21, publishedAt: parsePublishedAt('27/11/2026') })
+  sortEpisodes(collector)
+  assert.deepEqual(collector.lista.map(ep => ep.titulo), ['Dreamland', 'Kashita Maryoku wa Revo Barai de Kyousei Choushuu', 'Uchi no Otouto-domo ga Sumimasen'])
+})
+
+test('sin fecha en ningún episodio, se conserva el orden de la portada', () => {
+  const collector = createEpisodeCollector()
+  collector.add({ href: 'https://www.animedbs.online/dreamland-episodio-7/', title: 'Dreamland', epNum: 7 })
+  collector.add({ href: 'https://www.animedbs.online/kashita-maryoku-wa-revo-barai-de-kyousei-choushuu-episodio-9/', title: 'Kashita Maryoku wa Revo Barai de Kyousei Choushuu', epNum: 9 })
+  collector.add({ href: 'https://www.animedbs.online/uchi-no-otouto-domo-ga-sumimasen-episodio-21/', title: 'Uchi no Otouto-domo ga Sumimasen', epNum: 21 })
+  sortEpisodes(collector)
+  // Antes de la corrección, el ep 21 saltaba al primer puesto.
+  assert.deepEqual(collector.lista.map(ep => ep.epNum), [7, 9, 21])
 })
