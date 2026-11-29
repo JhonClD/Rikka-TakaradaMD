@@ -31,6 +31,7 @@ import { Transform } from 'stream'
 import { File as MegaFile } from 'megajs'
 import jpegThumbnailLibrary from '../src/libraries/jpeg-thumbnail.cjs'
 import { compressDw4 } from '../src/libraries/dw4-compress.js'
+import { generateWAMessageFromContent, getDevice } from 'baileys'
 
 // ─── Constantes ───────────────────────────────────────────────────────────────
 
@@ -1637,7 +1638,7 @@ async function resolverImagenAniList(ep) {
  * `jobResults` evita el caso SUB + LAT de la misma ficha: el segundo idioma
  * reutiliza el archivo ya descargado en vez de bajar cientos de MB otra vez.
  */
-async function enviarEpisodio(chatId, ep, conn, { preview = false } = {}) {
+async function enviarEpisodio(chatId, ep, conn, { preview = false, alreadySent = {} } = {}) {
   const { titulo, epNum, epUrl } = ep
   const recipients = [...new Set((Array.isArray(chatId) ? chatId : [chatId]).filter(Boolean))]
   if (!recipients.length) throw new Error('No hay chats receptores configurados')
@@ -1647,6 +1648,13 @@ async function enviarEpisodio(chatId, ep, conn, { preview = false } = {}) {
   const otherRecipients = recipients.filter(recipient => recipient !== central)
   const esLatino = ep.fuente === 'latino' || ep.idioma === 'latino'
   const fileName = buildFileName(titulo, epNum, esLatino ? 'latino' : 'dbs', ep.idioma, ep.slug)
+  // Reintento de la cola tras un fallo parcial: no reenviar lo que ya llegó
+  // (evita duplicados) y enviar solo lo que falta.
+  const yaEnviado = alreadySent || {}
+  const originalYa = new Set((yaEnviado.original || []).filter(r => recipients.includes(r)))
+  const enviados360Ya = new Set((yaEnviado['360'] || []).filter(r => recipients.includes(r)))
+  const enviadosOriginal = [...originalYa]
+  const enviados360 = [...enviados360Ya]
 
   const srvs = Array.isArray(ep.servidores)
     ? ep.servidores
@@ -1660,7 +1668,7 @@ async function enviarEpisodio(chatId, ep, conn, { preview = false } = {}) {
   // reintento reutiliza lo ya descargado y `releaseEpisodeDirIfIdle` la borra
   // cuando el episodio sale del todo de la cola.
   const tmpDir = episodeWorkDir(ep)
-  if (preview) {
+  if (preview && !enviadosOriginal.length) {
     const previewImage = await resolverImagenAniList(ep) || await resolverImagenEpisodio(ep)
     if (previewImage) {
       const previewMessage = await enviarConReintento(central, {
@@ -1714,24 +1722,40 @@ async function enviarEpisodio(chatId, ep, conn, { preview = false } = {}) {
 
   // 2) Envío del original desde disco. Pasar una ruta local hace que Baileys
   //    abra el archivo con createReadStream: no se duplica en memoria.
+  //    Al central solo si aún no lo tiene; a los demás por reenvío desde el
+  //    central, o directo si el central ya lo tenía de un intento anterior
+  //    (sin mensaje que reenviar).
   const sizeTexto = fmtBytes(fs.statSync(videoPath).size)
   let jpegThumbnail
   try { jpegThumbnail = await jpegThumbnailLibrary.createJpegThumbnail(videoPath) } catch (_) {}
-  const originalMessage = await enviarConReintento(central, {
-      document: { url: videoPath },
-      fileName: downloadedFileName,
-      mimetype: 'video/mp4',
-      jpegThumbnail,
-  })
-  for (const recipient of otherRecipients) {
-    await reenviarDesdeCentral(conn, originalMessage, recipient, {
-      document: { url: videoPath },
-      fileName: downloadedFileName,
-      mimetype: 'video/mp4',
-      jpegThumbnail,
+  let originalMessage = null
+  if (!originalYa.has(central)) {
+    originalMessage = await enviarConReintento(central, {
+        document: { url: videoPath },
+        fileName: downloadedFileName,
+        mimetype: 'video/mp4',
+        jpegThumbnail,
     })
+    enviadosOriginal.push(central)
   }
-  console.log(`[dbs-notify] 🚀 Enviado al central y reenviado a ${otherRecipients.length} chat(s): ${downloadedFileName} (${sizeTexto})${reused ? ' (archivo reutilizado)' : ''}`)
+  const fallidosOriginal = []
+  for (const recipient of otherRecipients) {
+    if (originalYa.has(recipient)) continue
+    try {
+      await reenviarDesdeCentral(conn, originalMessage, recipient, {
+        document: { url: videoPath },
+        fileName: downloadedFileName,
+        mimetype: 'video/mp4',
+        jpegThumbnail,
+      })
+      enviadosOriginal.push(recipient)
+    } catch (error) {
+      fallidosOriginal.push({ recipient, error })
+      console.error(`[dbs-notify] No se pudo enviar el original a ${recipient}: ${error.message}`)
+    }
+  }
+  if (!enviadosOriginal.length) throw new Error('No se pudo enviar el video original a ningún destinatario')
+  console.log(`[dbs-notify] 🚀 Enviado original a ${enviadosOriginal.length}/${recipients.length} chat(s): ${downloadedFileName} (${sizeTexto})${reused ? ' (archivo reutilizado)' : ''}`)
 
   // 3) Versión 360p. Se borra en cuanto se envía para no dejar dos veces el
   //    episodio en disco mientras la cola sigue con el siguiente.
@@ -1740,22 +1764,50 @@ async function enviarEpisodio(chatId, ep, conn, { preview = false } = {}) {
   try {
     await compressDw4(videoPath, video360Path, { label: 'DW4 AnimeDBS' })
     const jpegThumbnail360 = await jpegThumbnailLibrary.createJpegThumbnail(video360Path)
-    const reducedMessage = await enviarConReintento(central, {
-        document: { url: video360Path },
-        fileName: fileName360,
-        mimetype: 'video/mp4',
-        jpegThumbnail: jpegThumbnail360,
-    })
-    for (const recipient of otherRecipients) {
-      await reenviarDesdeCentral(conn, reducedMessage, recipient, {
-        document: { url: video360Path },
-        fileName: fileName360,
-        mimetype: 'video/mp4',
-        jpegThumbnail: jpegThumbnail360,
+    let reducedMessage = null
+    if (!enviados360Ya.has(central)) {
+      reducedMessage = await enviarConReintento(central, {
+          document: { url: video360Path },
+          fileName: fileName360,
+          mimetype: 'video/mp4',
+          jpegThumbnail: jpegThumbnail360,
       })
+      enviados360.push(central)
     }
-    console.log(`[dbs-notify] 🚀 Enviado /dw4 360p al central y reenviado a ${otherRecipients.length} chat(s): ${fileName360}`)
+    const fallidos360 = []
+    for (const recipient of enviadosOriginal) {
+      if (recipient === central || enviados360Ya.has(recipient)) continue
+      try {
+        await reenviarDesdeCentral(conn, reducedMessage, recipient, {
+          document: { url: video360Path },
+          fileName: fileName360,
+          mimetype: 'video/mp4',
+          jpegThumbnail: jpegThumbnail360,
+        })
+        enviados360.push(recipient)
+      } catch (error) {
+        fallidos360.push(recipient)
+        console.error(`[dbs-notify] No se pudo enviar la versión 360p a ${recipient}: ${error.message}`)
+      }
+    }
+    if (fallidos360.length) {
+      // El original ya se entregó: avisar solo a los afectados y lanzar un
+      // error de conexión para que la cola REINTENTE el episodio (sin
+      // reenviar lo que ya llegó, vía dbsAlreadySent) en lugar de darlo
+      // por resuelto y perder el 360p para siempre.
+      for (const chatId of fallidos360) {
+        try {
+          await enviarConReintento(chatId, { text: `⚠️ El original de *${titulo}* ep. *${zeroPad(epNum)}* fue enviado, pero falló la versión 360p.` })
+        } catch (_) {}
+      }
+      const err360 = new Error(`Connection Closed: 360p no llegó a ${fallidos360.length}/${enviadosOriginal.length} grupo(s)`)
+      err360.dbsAlreadySent = { original: [...enviadosOriginal], '360': [...enviados360] }
+      err360.dbsRecipientNoticeSent = true
+      throw err360
+    }
+    console.log(`[dbs-notify] 🚀 Enviado /dw4 360p a ${enviadosOriginal.length} chat(s): ${fileName360}`)
   } catch (error) {
+    if (error.dbsAlreadySent) throw error
     console.error(`[dbs-notify] No se pudo crear o enviar 360p: ${error.message}`)
     await reportDbsError(conn, `Versión 360p de ${titulo} ep. ${epNum}`, error)
     for (const recipient of recipients) {
@@ -1765,6 +1817,15 @@ async function enviarEpisodio(chatId, ep, conn, { preview = false } = {}) {
     }
   } finally {
     try { fs.rmSync(video360Path, { force: true }) } catch (_) {}
+  }
+  // Si algún destinatario no recibió el original, la cola reintenta el
+  // episodio con lo ya entregado guardado en dbsAlreadySent.
+  if (fallidosOriginal.length) {
+    const errOriginal = fallidosOriginal[0].error instanceof Error
+      ? fallidosOriginal[0].error
+      : new Error(String(fallidosOriginal[0].error))
+    errOriginal.dbsAlreadySent = { original: [...enviadosOriginal], '360': [...enviados360] }
+    throw errOriginal
   }
   return true
 }
@@ -1835,7 +1896,7 @@ async function procesarCola() {
           continue
         }
         try {
-          const result = await enviarEpisodio(activeRecipients, ep, conn, { preview: manual })
+          const result = await enviarEpisodio(activeRecipients, ep, conn, { preview: manual, alreadySent: item.alreadySent })
           // Si la ficha respondió pero no hay enlaces descargables, se marca
           // como visto para no reintentarlo en cada sondeo.
           markSeenByRecipients(activeRecipients, ep)
@@ -1846,12 +1907,15 @@ async function procesarCola() {
           sent = true
         } catch (error) {
           global.dbsQueueLastProgress = Date.now()
+          // Lo que ya llegó (original/360p por chat) se guarda en el ítem
+          // para que el reintento no lo reenvíe.
+          if (error.dbsAlreadySent) item.alreadySent = error.dbsAlreadySent
           const connectionError = /connection closed|stream errored|timed out|econnreset|econnrefused|socket hang up|precondition required|not open/i.test(error.message)
           if (connectionError && attempt < MAX_REINTENTOS) {
             await sleep(ESPERA_REINTENTO * attempt)
           } else if (connectionError) {
             removeQueueItem(item)
-            global.dbsEpisodeQueue.push({ recipients, ep, manual })
+            global.dbsEpisodeQueue.push({ recipients, ep, manual, alreadySent: item.alreadySent })
             await sleep(ESPERA_REQUEUE)
             sent = true
           } else {
@@ -1859,10 +1923,12 @@ async function procesarCola() {
             clearQueuedIds(item, recipients)
             releaseEpisodeDirIfIdle(ep)
             await reportDbsError(conn, `Entrega de ${ep.titulo} ep. ${ep.epNum}`, error)
-            for (const chatId of activeRecipients) {
-              try {
-                await enviarConReintento(chatId, { text: `❌ Error enviando *${ep.titulo}* ep *${zeroPad(ep.epNum)}*:\n${error.message}` })
-              } catch (_) {}
+            if (!error.dbsRecipientNoticeSent) {
+              for (const chatId of activeRecipients) {
+                try {
+                  await enviarConReintento(chatId, { text: `❌ Error enviando *${ep.titulo}* ep *${zeroPad(ep.epNum)}*:\n${error.message}` })
+                } catch (_) {}
+              }
             }
             sent = true
           }
@@ -2159,33 +2225,72 @@ let handler = async (m, { conn, text, usedPrefix, command, isOwner }) => {
   }
 
   if (command === 'dbsexample') {
-    const cantidad = Math.min(Math.max(parseInt(text?.trim(), 10) || 1, 1), 10)
-    await m.reply(`🔍 Obteniendo los *${cantidad}* episodio(s) más reciente(s) de *AnimeDBS*...`)
+    const raw = text?.trim() || ''
+    const num = parseInt(raw)
+
     let lista
     try {
       lista = await fetchLatestEpisodesDBS({ force: true })
       if (!lista.length) return m.reply('❌ Sin episodios de AnimeDBS disponibles.')
-      lista = await seleccionarVersionPreferidaDBS(lista, { limit: cantidad })
+      lista = await seleccionarVersionPreferidaDBS(lista, { limit: 10 })
       if (!lista.length) return m.reply('❌ No hay enlaces SUB ni LAT disponibles.')
     } catch (error) {
       return m.reply(mensajeDeError(error))
     }
-    const seleccion = lista.slice(0, cantidad)
-    if (seleccion.length > 1) {
-      await m.reply([
-        `📋 *${seleccion.length} episodios más recientes (según fecha de publicación):*`,
-        '',
-        ...seleccion.map((ep, index) => `${index + 1}. *${ep.titulo}* — Ep ${zeroPad(ep.epNum)} (${ep.idioma.toUpperCase()})`),
-        '',
-        '⏳ _Se enviarán de uno en uno..._',
-      ].join('\n'))
+
+    // Sin número: lista de los 10 más recientes para elegir (con botones en móvil)
+    if (!raw) {
+      const top = lista.slice(0, 10)
+      const textoLista = `📋 *10 episodios más recientes (AnimeDBS):*\n\n` + top.map((ep, i) => `${i + 1}. *${ep.titulo}* — Ep ${zeroPad(ep.epNum)} (${ep.idioma.toUpperCase()})`).join('\n') + `\n\n👉 Para enviar uno, usa *${usedPrefix}dbsexample <número>*\nEj: *${usedPrefix}dbsexample 3* envía el #3 de la lista.`
+      let isMobile = true
+      try { const device = getDevice(m.key.id); isMobile = device !== 'desktop' && device !== 'web' } catch { /* por defecto botones */ }
+      if (isMobile) {
+        try {
+          const interactiveMessage = {
+            body: { text: `📋 *10 episodios más recientes (AnimeDBS):*\n\nToca un episodio para enviarlo.` },
+            footer: { text: `${global.wm || 'Rikka-TakaradaMD'}` },
+            header: { title: '*AnimeDBS*', hasMediaAttachment: false },
+            nativeFlowMessage: {
+              buttons: [{
+                name: 'single_select',
+                buttonParamsJson: JSON.stringify({
+                  title: 'Elegir episodio',
+                  sections: [{
+                    title: 'Más recientes',
+                    highlight_label: '',
+                    rows: top.map((e, i) => ({
+                      header: `${e.titulo}`.substring(0, 60),
+                      title: `Episodio ${zeroPad(e.epNum)} (${e.idioma.toUpperCase()})`,
+                      description: 'Toca para enviar este episodio',
+                      id: `${usedPrefix}dbsexample ${i + 1}`
+                    }))
+                  }]
+                })
+              }],
+              messageParamsJson: ''
+            }
+          }
+          const msg = generateWAMessageFromContent(
+            m.chat,
+            { viewOnceMessage: { message: { messageContextInfo: { deviceListMetadata: {}, deviceListMetadataVersion: 2 }, interactiveMessage } } },
+            { userJid: conn.user.jid, quoted: m }
+          )
+          await conn.relayMessage(m.chat, msg.message, { messageId: msg.key.id })
+          return
+        } catch (err) { console.error(`[dbs-notify] Error al enviar lista con botones: ${err.message}`) }
+      }
+      return m.reply(textoLista)
     }
-    for (const ep of seleccion) {
-      const id = `${m.chat}:${ep.id}`
-      if (global.dbsQueuedIds.has(id)) continue
-      global.dbsEpisodeQueue.push({ recipients: [m.chat], ep, manual: true })
-      global.dbsQueuedIds.add(id)
-    }
+
+    // Con número: envía solo ese episodio de la lista
+    if (!Number.isInteger(num) || num < 1 || num > 10) return m.reply(`❌ Usa un número del *1* al *10*.\nEj: *${usedPrefix}dbsexample 3*`)
+    const ep = lista[num - 1]
+    if (!ep) return m.reply(`❌ No hay episodio #${num} en la lista de los 10 más recientes.`)
+    const id = `${m.chat}:${ep.id}`
+    if (global.dbsQueuedIds.has(id)) return m.reply(`⏳ *${ep.titulo}* — Ep ${zeroPad(ep.epNum)} ya está en cola.`)
+    global.dbsEpisodeQueue.push({ recipients: [m.chat], ep, manual: true })
+    global.dbsQueuedIds.add(id)
+    await m.reply(`📤 Enviando *${ep.titulo}* — Ep ${zeroPad(ep.epNum)}...`)
     procesarCola().catch(() => {})
     return
   }
