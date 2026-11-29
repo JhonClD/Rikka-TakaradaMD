@@ -359,8 +359,8 @@ async function conFlareSolverr(url, _headers, timeout = DBS_HTTP_TIMEOUT, binari
 let estrategiaActual = null
 
 const ESTRATEGIAS = [
-  { nombre: 'wreq', ejecutar: conWreq, huella: true },
   { nombre: 'impit', ejecutar: conImpit, huella: true },
+  { nombre: 'wreq', ejecutar: conWreq, huella: true },
   { nombre: 'axios', ejecutar: conAxios, huella: false },
   { nombre: 'curl', ejecutar: conCurl, huella: false },
   { nombre: 'flaresolverr', ejecutar: conFlareSolverr, huella: true },

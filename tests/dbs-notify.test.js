@@ -38,7 +38,7 @@ function ejecutar() {
 // El cliente está embebido en plugins/dbs-notify.js; estos tests lo cargan desde
 // ahí para que nunca haya dos archivos desincronizados. Se levanta un servidor
 // local que imita a un WAF y se comprueba que escala entre estrategias
-// (wreq → impit → axios → curl), que un 403 se traduce en un error accionable y
+// (impit → wreq → axios → curl), que un 403 se traduce en un error accionable y
 // que un 5xx sí se reintenta. No se toca la red real.
 //
 // El plugin exporta estas piezas solo para pruebas: al bot le llega el default.
