@@ -515,6 +515,16 @@ const connectionOptions = {
   // objeto truthy sin `participants` al enviar a grupos/estados.
   cachedGroupMetadata: async (jid) => global.conn?.chats?.[jid]?.metadata || undefined,
   keepAliveIntervalMs: 30000,
+  // Opciones de socket tomadas de Aethero (core/library/waClient.js): verificar
+  // el MAC de las sincronizaciones de estado (patch/snapshot), reintentos de
+  // escritura de estado con más pausa entre intentos, más tiempo para conectar
+  // y más pausa antes de re-pedir un mensaje tras un fallo de descifrado.
+  // (Defaults del fork: connectTimeoutMs 20000, retryRequestDelayMs 250,
+  // transactionOpts {10, 3000}, appStateMacVerification {false, false}.)
+  connectTimeoutMs: 60000,
+  retryRequestDelayMs: 5000,
+  transactionOpts: { maxCommitRetries: 5, delayBetweenTriesMs: 5000 },
+  appStateMacVerification: { patch: true, snapshot: true },
   maxIdleTimeMs: 120000,
   version,
 };
