@@ -83,6 +83,25 @@ let _credRefresh = null
 
 const delay = ms => new Promise(r => setTimeout(r, ms))
 
+// Cliente HTTP diferido: el notifier no debe caerse al importar si falta el binario nativo de Impit.
+let impitClientPromise = null
+async function getImpitClient() {
+  if (!impitClientPromise) {
+    impitClientPromise = import('impit')
+      .then(({ Impit }) => new Impit({ browser: 'chrome' }))
+      .catch(error => {
+        console.warn(`[CR-Notify] impit no disponible; usando fetch nativo como respaldo: ${error.message}`)
+        return null
+      })
+  }
+  return impitClientPromise
+}
+
+async function fetchWithImpit(url, options = {}) {
+  const client = await getImpitClient()
+  return client ? client.fetch(url, options) : globalThis.fetch(url, options)
+}
+
 function writeJsonAtomic(path, value) {
   const tmp = `${path}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`
   writeFileSync(tmp, JSON.stringify(value, null, 2), 'utf-8')
@@ -216,7 +235,7 @@ async function withGlobalLock(fn) {
 }
 
 async function fetchCredentialsFrom(url) {
-  const res = await fetch(url, {
+  const res = await fetchWithImpit(url, {
     headers: { Accept: 'application/json', 'User-Agent': CR_WEB_UA },
     redirect: 'follow',
     signal: AbortSignal.timeout(10_000),
@@ -348,7 +367,7 @@ async function preLogin(force = false) {
   if (!force && _cookies && Date.now() < _cookiesExp) return
   await refreshCredentials()
   try {
-    const res = await fetch(CR_BASE, { headers: { 'User-Agent': CR_UA }, signal: AbortSignal.timeout(10_000) })
+    const res = await fetchWithImpit(CR_BASE, { headers: { 'User-Agent': CR_UA }, signal: AbortSignal.timeout(10_000) })
     const raw = res.headers.getSetCookie?.() || []
     _cookies = raw.map(c => c.split(';')[0]).join('; ')
     _cookiesExp = Date.now() + COOKIE_TTL
@@ -375,7 +394,7 @@ async function postAuthToken(formParams, { authorization, userAgent = CR_UA, ext
       }
       if (cookieHeader) headers['Cookie'] = cookieHeader
 
-      const res = await fetch(endpoint, {
+      const res = await fetchWithImpit(endpoint, {
         method: 'POST',
         headers,
         body: new URLSearchParams(formParams).toString(),
@@ -643,7 +662,7 @@ async function crFetch(path, params = {}, base = CR_BETA, timeoutMs = 20_000) {
     const token = await getToken()
     const headers = { 'Authorization': `Bearer ${token}`, 'User-Agent': CR_UA, 'Accept': 'application/json' }
     if (_cookies) headers['Cookie'] = _cookies
-    const res = await fetch(url.toString(), {
+    const res = await fetchWithImpit(url.toString(), {
       headers,
       signal: AbortSignal.timeout(timeoutMs),
     })
@@ -687,6 +706,9 @@ function normalizeEpisode(p) {
   const epNum   = p.episode_number ?? meta.episode_number ?? null
   const epId    = p.id || ''
   const slug    = p.slug_title || meta.slug_title || ''
+  const seriesId = meta.series_id || p.series_id || ''
+  const seasonId = meta.season_id || p.season_id || ''
+  const seasonNumber = meta.season_display_number ?? meta.season_number ?? p.season_display_number ?? p.season_number ?? ''
 
   let locale = p.audio_locale || meta.audio_locale || ''
   if (!locale && Array.isArray(meta.audio_locales) && meta.audio_locales.length) {
@@ -694,19 +716,21 @@ function normalizeEpisode(p) {
   }
 
   let seriesName = p.series_title || meta.series_title || ''
-  const seasonTitle = p.season_title || meta.season_title || ''
-  if (seasonTitle && seriesName && !seriesName.includes(seasonTitle) && !seasonTitle.startsWith(seriesName)) {
-    seriesName += ` ${seasonTitle}`
-  }
   if (!seriesName.trim()) seriesName = p.title || 'Anime Desconocido'
 
   return {
     id: epId,
     series: seriesName.trim(),
+    seriesId,
+    seasonId,
+    seasonNumber,
+    seasonTitle: p.season_title || meta.season_title || '',
     epTitle: p.title || '',
     epNum: epNum !== null ? epNum : 'Especial',
     link: `https://www.crunchyroll.com/watch/${epId}${slug ? `/${slug}` : ''}`,
     audioLocale: locale,
+    subtitleLocales: meta.subtitle_locales || p.subtitle_locales || [],
+    description: p.description || '',
     image: extractImage(p.images),
     airTime
   }
@@ -765,7 +789,7 @@ function parseRssItems(xml) {
 }
 
 async function fetchRssEpisodes() {
-  const res = await fetch(CR_RSS, {
+  const res = await fetchWithImpit(CR_RSS, {
     headers: { Accept: 'application/rss+xml, application/xml;q=0.9, */*;q=0.5', 'User-Agent': CR_UA },
     signal: AbortSignal.timeout(15_000),
   })
@@ -775,26 +799,45 @@ async function fetchRssEpisodes() {
   return parseRssItems(xml)
 }
 
-const FLAG = {
-  'ja-JP':'🇯🇵','en-US':'🇺🇸','es-419':'🇲🇽','es-LA':'🇲🇽','es-ES':'🇪🇸','pt-BR':'🇧🇷',
-  'fr-FR':'🇫🇷','de-DE':'🇩🇪','it-IT':'🇮🇹','ru-RU':'🇷🇺','ar-SA':'🇸🇦',
+const LOCALE_DISPLAY = {
+  'ja-JP':['Japonés','🇯🇵'],'en-US':['Inglés','🇺🇸'],'es-419':['Español Latino','🇲🇽'],'es-LA':['Español Latino','🇲🇽'],
+  'es-ES':['Español España','🇪🇸'],'pt-BR':['Portugués BR','🇧🇷'],'pt-PT':['Portugués Portugal','🇵🇹'],
+  'fr-FR':['Francés','🇫🇷'],'de-DE':['Alemán','🇩🇪'],'it-IT':['Italiano','🇮🇹'],'ru-RU':['Ruso','🇷🇺'],
+  'ar-SA':['Árabe','🇸🇦'],'id-ID':['Indonesio','🇮🇩'],'ms-MY':['Malayo','🇲🇾'],'th-TH':['Tailandés','🇹🇭'],
+  'vi-VN':['Vietnamita','🇻🇳'],'zh-HK':['Cantonés','🇭🇰'],'zh-TW':['Chino tradicional','🇹🇼'],
+  'zh-CN':['Chino simplificado','🇨🇳'],'ko-KR':['Coreano','🇰🇷'],'hi-IN':['Hindi','🇮🇳'],
 }
-const LOCALE_NAME = {
-  'ja-JP':'Japonés','en-US':'Inglés','es-419':'Latino','es-LA':'Latino','es-ES':'Castellano',
-  'pt-BR':'Portugués','fr-FR':'Francés','de-DE':'Alemán','it-IT':'Italiano','ru-RU':'Ruso','ar-SA':'Árabe',
+const ROMAJI_SERIES_TITLES = {
+  GT00385792: 'Jyu-Oh Mujin Dandivine',
 }
 const ALLOWED_LOCALES = new Set(['ja-JP','es-419','es-LA','es-ES'])
 
 function formatCaption(ep) {
-  const audioFlag  = FLAG[ep.audioLocale] || '🌐'
-  const localeName = LOCALE_NAME[ep.audioLocale] || ep.audioLocale || 'Desconocido'
-  const epLabel    = `Ep. ${ep.epNum}`
-  const epLine     = ep.epTitle ? `${epLabel} - ${ep.epTitle}` : epLabel
+  const englishTitle = ep.series || 'Anime Desconocido'
+  const romajiTitle = ROMAJI_SERIES_TITLES[ep.seriesId] || englishTitle
+  const [audioName, audioFlag] = LOCALE_DISPLAY[ep.audioLocale] || [ep.audioLocale || 'Desconocido', '🌐']
+  const episodeLine = `🎬 Episodio ${ep.epNum}${ep.epTitle ? ` - ${ep.epTitle}` : ''}`
+  const season = ep.seasonNumber || ep.seasonTitle || 'No disponible'
+  const subtitles = [...new Set((ep.subtitleLocales || []).map(locale => {
+    const [name, flag] = LOCALE_DISPLAY[locale] || [locale, '🌐']
+    return `${name} ${flag}`
+  }))]
+  const subtitleLine = subtitles.length ? subtitles.join(', ') : 'No disponible'
+  const description = ep.description ? `\n\n💬 ${ep.description}` : ''
+
   return (
-    `📺 ${ep.series}\n` +
-    `🎬 ${epLine}\n` +
-    `${audioFlag} ${localeName}\n\n` +
-    `${ep.link}`
+    `🆕 New Episode\n\n` +
+    `📺 ${romajiTitle}\n` +
+    `📺 ${englishTitle}\n\n` +
+    `📂 Temporada: ${season}\n` +
+    `${episodeLine}\n\n` +
+    `*📂 Serie_ID:* \`${ep.seriesId || 'No disponible'}\`\n` +
+    `*📂 Season_ID:* \`${ep.seasonId || 'No disponible'}\`\n` +
+    `*📂 Episode_ID:* \`${ep.id || 'No disponible'}\`\n\n` +
+    `*🔮 Audio:* ${audioName} ${audioFlag}\n` +
+    `*📄 Subtítulos:*\n> ${subtitleLine}` +
+    `${description}\n\n` +
+    `📰 ${ep.link}`
   )
 }
 
@@ -1264,4 +1307,5 @@ if (!IS_TEST_CONTEXT) {
   })()
 }
 
+export { formatCaption, normalizeEpisode }
 export default handler
